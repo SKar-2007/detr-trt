@@ -1,0 +1,192 @@
+# detr-trt
+
+[![CI](https://github.com/SKar-2007/detr-trt/actions/workflows/ci.yml/badge.svg)](https://github.com/SKar-2007/detr-trt/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+
+**Export → FP16-safe TensorRT → single-artifact mAP for Apache-2.0 DETR detectors** (RF-DETR, D-FINE).
+
+Deploying a transformer detector to TensorRT usually fails in exactly three ways.
+`detr-trt` is a small CLI that fixes all three in one command:
+
+1. **Dynamic batch engines.** `rfdetr`'s ONNX export supports `dynamic_batch=True`,
+   but its TensorRT path has no `min/opt/max` optimization profile, so engines end up
+   locked to batch 1. `detr-trt build` always creates a real dynamic-batch profile.
+2. **FP16 LayerNorm collapse.** Naive `BuilderFlag.FP16` on a DETR backbone/transformer
+   frequently blows up numerically in `LayerNorm`. The builder detects normalization
+   layers, pins them to FP32, and sets `OBEY_PRECISION_CONSTRAINTS` so TensorRT cannot
+   silently undo it — the rest of the graph stays fast FP16.
+3. **Mismatched benchmark numbers.** Reporting PyTorch FP32 mAP next to a TensorRT FP16
+   latency makes a table meaningless. `detr-trt map` and `detr-trt bench` run on the
+   **exact same `.engine` file** you ship.
+
+---
+
+## Install
+
+```bash
+git clone https://github.com/SKar-2007/detr-trt.git
+cd detr-trt
+uv venv --python 3.11 && source .venv/bin/activate
+
+# CPU-only contributor setup (lint + all unit tests, no GPU needed):
+uv pip install -e ".[dev,onnx,eval,server]"
+
+# Full GPU setup (Kaggle / workstation with an NVIDIA GPU):
+uv pip install -e ".[rfdetr,tensorrt,onnx,eval]"
+```
+
+Optional extras keep a MacBook productive: everything in `src/` imports without
+torch, TensorRT, or pycocotools until you actually call into it.
+
+| extra | provides |
+| --- | --- |
+| `rfdetr` | RF-DETR Nano/Small/Medium/Large (Apache-2.0) |
+| `dfine` | D-FINE via Hugging Face `transformers` |
+| `onnx` | ONNX export + ONNX Runtime reference backend |
+| `tensorrt` | TensorRT 10.x engine build + CUDA-event benchmarking |
+| `eval` | `pycocotools` single-artifact mAP |
+| `server` | FastAPI demo service |
+| `dev` | `pytest`, `ruff` |
+
+## Quickstart
+
+```bash
+# 1. Export a dynamic-batch ONNX model
+detr-trt export --model rfdetr-n --out artifacts/ --dynamic-batch
+
+# 2. Compile it: FP16 with LayerNorm pinned to FP32, batch profile 1/4/8
+detr-trt build --onnx artifacts/inference_model.onnx \
+               --out artifacts/rfdetr_n_fp16.engine \
+               --fp16 --pin-layernorm --min-batch 1 --opt-batch 4 --max-batch 8
+
+# 3. Verify the engine against eager PyTorch (max abs diff + cosine similarity)
+detr-trt verify --model rfdetr-n --engine artifacts/rfdetr_n_fp16.engine --batches 1,4
+
+# 4. Benchmark it (CUDA events: p50 / p95 / p99 / FPS)
+detr-trt bench --engine artifacts/rfdetr_n_fp16.engine --batches 1,4,8 --runs 100
+
+# 5. Score COCO mAP on that same .engine file
+detr-trt map --model rfdetr-n --engine artifacts/rfdetr_n_fp16.engine --coco coco/
+```
+
+Other commands: `detr-trt models` (list supported ids), `detr-trt serve` (Swagger UI demo).
+
+## Verify on a free GPU (Kaggle T4)
+
+The T4 is the GPU used in the official RF-DETR benchmarks, and Kaggle gives you
+2×T4 for ~30 h/week at $0. Open a notebook with **GPU T4 x2 + Internet on** and run:
+
+```bash
+!git clone https://github.com/SKar-2007/detr-trt.git
+%cd detr-trt
+!pip install -q -e ".[rfdetr,tensorrt,onnx,eval]"
+!python scripts/kaggle_smoke.py
+```
+
+That script runs the whole chain: ONNX export → PyTorch/ONNX parity → naive FP16
+engine vs LayerNorm-pinned FP16 engine → parity per engine → latency table at
+batch 1/4/8 → optional COCO mAP on the pinned engine. It also prints a `trtexec`
+command so you can cross-check the Python timings.
+
+## Benchmark table
+
+Fill this in from your own `kaggle_smoke.py` run (or `detr-trt bench` + `detr-trt map`).
+Numbers are intentionally not checked in — a benchmark you did not measure is a
+benchmark nobody should trust.
+
+| model | backend | batch | p50 ms | p95 ms | p99 ms | FPS | COCO AP | AP50 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| rfdetr-n | PyTorch FP32 | 1 | — | — | — | — | — | — |
+| rfdetr-n | ONNX Runtime CUDA | 1 | — | — | — | — | — | — |
+| rfdetr-n | TensorRT FP16 (naive) | 1 | — | — | — | — | — | — |
+| rfdetr-n | TensorRT FP16 (pinned) | 1 | — | — | — | — | — | — |
+| rfdetr-n | TensorRT FP16 (pinned) | 4 | — | — | — | — | — | — |
+| rfdetr-n | TensorRT FP16 (pinned) | 8 | — | — | — | — | — | — |
+
+Reproduce with:
+
+```bash
+detr-trt bench --engine artifacts/rfdetr_n_fp16.engine --batches 1,4,8
+detr-trt map   --model rfdetr-n --engine artifacts/rfdetr_n_fp16.engine --coco coco/
+```
+
+## Demo service (60-second test drive)
+
+```bash
+detr-trt serve --onnx artifacts/inference_model.onnx   # Swagger UI at /docs
+# or fully containerized (CPU / ONNX Runtime):
+make docker-demo
+```
+
+* `GET /health` — liveness
+* `GET /ready` — readiness (loads the model on first call)
+* `POST /predict?annotate=false` — upload an image, get `{label, score, bbox_xyxy}` JSON
+  plus measured `inference_ms`; `annotate=true` returns a PNG with boxes drawn
+
+## Architecture
+
+```
+src/detr_trt/
+├── adapters/
+│   ├── base.py          # BaseDetectorAdapter contract + shared DETR decoding
+│   ├── rfdetr.py        # RF-DETR Nano/Small/Medium/Large
+│   └── dfine.py         # D-FINE (HF transformers)
+├── trt/
+│   ├── builder.py       # TensorRT 10.x: dynamic profiles + FP32 LayerNorm pinning
+│   └── runner.py        # execute_async_v3 wrapper + CUDA-event timing
+├── eval/
+│   ├── parity.py        # max abs diff / cosine similarity reports
+│   ├── onnx_runner.py   # ONNX Runtime reference backend
+│   └── coco_map.py      # single-artifact pycocotools evaluation
+├── cli.py               # typer CLI: export / build / verify / bench / map / serve
+└── server.py            # FastAPI demo
+```
+
+Every model family implements one interface, so adding a detector is a single file:
+
+```python
+class MyAdapter(BaseDetectorAdapter):
+    def spec(self) -> ModelSpec: ...            # input name, H×W, output names
+    def export_onnx(self, out, dynamic_batch): ...
+    def run_pytorch(self, batch): ...           # reference outputs
+    def postprocess(self, outputs, image_sizes): ...  # -> boxes/scores/labels
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full template.
+
+## TensorRT 10 notes
+
+The builder/runner use only the post-10.x tensor-name API:
+
+| removed (≤ 8.x/9.x) | used here |
+| --- | --- |
+| `context.set_binding_shape` | `context.set_input_shape` |
+| `context.set_binding_address` | `context.set_tensor_address` |
+| `engine.execute_async_v2` | `context.execute_async_v3` |
+
+## Limitations & next steps
+
+* **INT8 is not implemented** — a static calibration workflow with an AP-drop report
+  is the natural next precision tier (tracked as a good-first-issue).
+* **Single input tensor** — multi-input graphs (e.g. with auxiliary masks) are rejected
+  with a clear error rather than silently mis-run.
+* **Benchmark numbers above are placeholders** until someone runs `kaggle_smoke.py`
+  and opens a PR with real T4 / RTX 4090 / Jetson Orin rows.
+* **D-FINE export is experimental**: it relies on `transformers` shipping
+  `DFineForObjectDetection`; the HF repo id is overridable via `DFineAdapter(repo_id=...)`.
+* **Segmentation (RF-DETR-Seg) and edge backends (ExecuTorch/CoreML/WebGPU)** are
+  deliberately out of scope for now — each is an independent PR against the adapter
+  contract.
+* Accuracy parity is checked with random and real images at batch 1/4; a full
+  5 000-image COCO run is required before publishing AP numbers.
+
+## Contributing
+
+New detector, new hardware, new benchmark table = one clean PR.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) — adding an adapter is ~25 lines.
+
+## License
+
+[Apache-2.0](LICENSE) — same as RF-DETR and D-FINE, so commercial teams can adopt it
+without AGPL concerns.

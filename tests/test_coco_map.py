@@ -1,0 +1,182 @@
+"""Single-artifact COCO mAP evaluator tests.
+
+Uses a synthetic COCO dataset (4 tiny images + perfect predictions) so the full
+``evaluate_dataset -> pycocotools`` path is exercised without downloading COCO.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from detr_trt.adapters.base import BaseDetectorAdapter, ModelSpec
+from detr_trt.eval.coco_map import (
+    detections_to_coco_results,
+    evaluate_dataset,
+    locate_coco,
+    resolve_category_ids,
+    run_coco_eval,
+)
+
+pycocotools = pytest.importorskip("pycocotools", reason="eval extra not installed")
+
+
+class FixedBoxAdapter(BaseDetectorAdapter):
+    """Adapter that always predicts one box matching the synthetic ground truth."""
+
+    def spec(self) -> ModelSpec:
+        return ModelSpec(
+            name="fixed",
+            input_name="input",
+            input_height=32,
+            input_width=32,
+            output_names=("dets", "labels"),
+        )
+
+    def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
+        raise NotImplementedError
+
+    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+        raise NotImplementedError
+
+    def class_labels(self) -> tuple[str, ...]:
+        return ("person",)
+
+    def postprocess(
+        self, outputs: dict[str, np.ndarray], image_sizes: list[tuple[int, int]]
+    ) -> list[dict[str, np.ndarray]]:
+        out = []
+        for (w, h) in image_sizes:
+            # Ground-truth box is [10, 10, 50, 50] xyxy in a 100x100 image.
+            out.append(
+                {
+                    "boxes": np.array([[10.0, 10.0, 50.0, 50.0]]),
+                    "scores": np.array([0.95]),
+                    "labels": np.array([0]),  # contiguous class index
+                }
+            )
+        return out
+
+
+@pytest.fixture
+def tiny_coco(tmp_path: Path) -> tuple[Path, Path]:
+    image_dir = tmp_path / "val2017"
+    ann_dir = tmp_path / "annotations"
+    image_dir.mkdir(parents=True)
+    ann_dir.mkdir(parents=True)
+
+    images, annotations = [], []
+    for i in range(4):
+        Image.new("RGB", (100, 100), (20 * i, 40, 60)).save(image_dir / f"{i:012d}.jpg")
+        images.append({"id": i, "file_name": f"{i:012d}.jpg", "width": 100, "height": 100})
+        annotations.append(
+            {
+                "id": i + 1,
+                "image_id": i,
+                "category_id": 1,
+                "bbox": [10.0, 10.0, 40.0, 40.0],
+                "area": 1600.0,
+                "iscrowd": 0,
+            }
+        )
+    gt = {
+        "images": images,
+        "annotations": annotations,
+        "categories": [{"id": 1, "name": "person"}, {"id": 2, "name": "dog"}],
+    }
+    ann_file = ann_dir / "instances_val2017.json"
+    ann_file.write_text(json.dumps(gt))
+    return image_dir, ann_file
+
+
+def _predict(batch: np.ndarray) -> dict[str, np.ndarray]:
+    n = batch.shape[0]
+    return {"dets": np.zeros((n, 1, 4), dtype=np.float32)}
+
+
+def test_locate_coco_finds_standard_layout(tmp_path: Path, tiny_coco):
+    image_dir, _ = tiny_coco
+    found_images, found_ann = locate_coco(tmp_path)
+    assert found_images == image_dir
+    assert found_ann.name == "instances_val2017.json"
+
+
+def test_locate_coco_missing_raises(tmp_path: Path):
+    with pytest.raises(FileNotFoundError, match="Could not locate"):
+        locate_coco(tmp_path / "nothing")
+
+
+def test_resolve_category_ids_from_names(tiny_coco):
+    _, ann = tiny_coco
+    assert resolve_category_ids(ann, class_labels=("person",)) == (1,)
+    with pytest.raises(ValueError, match="does not match any COCO category"):
+        resolve_category_ids(ann, class_labels=("spaceship",))
+
+
+def test_resolve_category_ids_prefers_explicit_map(tiny_coco):
+    _, ann = tiny_coco
+    assert resolve_category_ids(ann, coco_ids=(7, 8)) == (7, 8)
+
+
+def test_resolve_category_ids_requires_some_mapping(tiny_coco):
+    _, ann = tiny_coco
+    with pytest.raises(ValueError, match="neither"):
+        resolve_category_ids(ann)
+
+
+def test_detections_to_coco_results_format():
+    det = [
+        {
+            "boxes": np.array([[10.0, 20.0, 40.0, 60.0]]),  # xyxy
+            "scores": np.array([0.87]),
+            "labels": np.array([3]),
+        }
+    ]
+    results = detections_to_coco_results(det, image_ids=[42])
+    assert results == [
+        {"image_id": 42, "category_id": 3, "bbox": [10.0, 20.0, 30.0, 40.0], "score": 0.87}
+    ]
+
+
+def test_run_coco_eval_perfect_predictions(tiny_coco):
+    _, ann = tiny_coco
+    predictions = [
+        {
+            "image_id": i,
+            "category_id": 1,
+            "bbox": [10.0, 10.0, 40.0, 40.0],
+            "score": 0.99,
+        }
+        for i in range(4)
+    ]
+    stats = run_coco_eval(ann, predictions)
+    assert stats["AP"] == pytest.approx(1.0, abs=1e-6)
+    assert stats["AP50"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_run_coco_eval_empty_predictions_returns_zeros(tiny_coco):
+    _, ann = tiny_coco
+    stats = run_coco_eval(ann, [])
+    assert stats["AP"] == 0.0
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 4])
+def test_evaluate_dataset_end_to_end(tiny_coco, batch_size: int):
+    image_dir, ann = tiny_coco
+    result = evaluate_dataset(
+        FixedBoxAdapter(),
+        _predict,
+        image_dir=image_dir,
+        annotation_file=ann,
+        batch_size=batch_size,
+    )
+    assert result.num_images == 4
+    assert result.batch_size == batch_size
+    assert result.AP == pytest.approx(1.0, abs=1e-6)
+    assert result.AP50 == pytest.approx(1.0, abs=1e-6)
+    assert result.extra["predictions"] == 4
+    assert result.seconds > 0

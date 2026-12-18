@@ -1,0 +1,49 @@
+"""ONNX Runtime inference wrapper — the CPU/GPU reference backend for ``verify``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+__all__ = ["OnnxRunner"]
+
+
+class OnnxRunner:
+    """Run an ONNX model with dynamic batch support.
+
+    Uses CUDAExecutionProvider when available and falls back to CPU (slower, but
+    keeps ``detr-trt verify`` usable on laptops without a GPU).
+    """
+
+    def __init__(self, onnx_path: Path, prefer_cuda: bool = True, verbose: bool = False):
+        try:
+            import onnxruntime as ort
+        except ModuleNotFoundError as exc:  # pragma: no cover
+            raise ModuleNotFoundError(
+                "ONNX Runtime is required: pip install \"detr-trt[onnx]\""
+            ) from exc
+
+        available = ort.get_available_providers()
+        providers: list[str] = []
+        if prefer_cuda and "CUDAExecutionProvider" in available:
+            providers.append("CUDAExecutionProvider")
+        providers.append("CPUExecutionProvider")
+
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3 if not verbose else 0
+        self.session = ort.InferenceSession(str(onnx_path), opts, providers=providers)
+        self.providers = self.session.get_providers()
+        self.input_names = [i.name for i in self.session.get_inputs()]
+        self.output_names = [o.name for o in self.session.get_outputs()]
+
+    def infer(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+        if len(self.input_names) != 1:
+            raise NotImplementedError(
+                f"Multi-input ONNX models are not supported yet: {self.input_names}"
+            )
+        outputs = self.session.run(self.output_names, {self.input_names[0]: batch})
+        return dict(zip(self.output_names, outputs, strict=True))
+
+    # Alias so ONNX and TensorRT backends are interchangeable in eval code.
+    infer_numpy = infer

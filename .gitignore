@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# detr-trt project artifacts
+artifacts/
+coco/
+*.engine
+*.onnx
+.detr_trt_cache/
+
+# uv lock: regenerated per-platform (extras include GPU-only wheels like tensorrt)
+uv.lock
