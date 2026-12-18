@@ -104,12 +104,18 @@ artifact**. Copy the table shape from the README.
 
 ## Good first issues
 
-Open `good first issue` tickets live on the tracker — current favorites:
+Open [`good first issue`](https://github.com/SKar-2007/detr-trt/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+tickets live on the tracker:
 
-* RF-DETR-Seg mask upsampling support
-* LW-DETR adapter
-* INT8 static calibration workflow + AP-drop report
-* ExecuTorch / CoreML export backend
-* Benchmark rows for RTX 4090 / Jetson Orin
+* [#2 — LW-DETR adapter](https://github.com/SKar-2007/detr-trt/issues/2)
+* [#3 — RF-DETR-Seg mask post-processing](https://github.com/SKar-2007/detr-trt/issues/3)
+* [#5 — Benchmark rows for RTX 4090 / Jetson Orin](https://github.com/SKar-2007/detr-trt/issues/5)
+* [#6 — Validate the D-FINE adapter](https://github.com/SKar-2007/detr-trt/issues/6)
+
+[`help wanted`](https://github.com/SKar-2007/detr-trt/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+(for larger PRs):
+
+* [#1 — INT8 calibration workflow & AP-drop report](https://github.com/SKar-2007/detr-trt/issues/1)
+* [#4 — Edge export backend (ExecuTorch / CoreML / WebGPU)](https://github.com/SKar-2007/detr-trt/issues/4)
 
 Questions? Open an issue with what you tried and the traceback.
