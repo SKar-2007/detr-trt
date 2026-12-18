@@ -84,22 +84,28 @@ def _make_predict_fn(engine: Path | None, onnx: Path | None):
 
 
 def _print_parity(reports) -> None:
+    gated = any(r.conf_max_abs is not None for r in reports)
     table = Table(title="Numerical parity (reference vs candidate)")
     table.add_column("output")
     table.add_column("max abs diff", justify="right")
+    if gated:
+        table.add_column("conf max diff", justify="right")
     table.add_column("mean abs diff", justify="right")
     table.add_column("cosine sim", justify="right")
     table.add_column("result", justify="right")
     for r in reports:
         status = "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]"
-        table.add_row(
-            r.output_name,
-            f"{r.max_abs_diff:.3e}",
-            f"{r.mean_abs_diff:.3e}",
-            f"{r.cosine_sim:.6f}",
-            status,
-        )
+        row = [r.output_name, f"{r.max_abs_diff:.3e}"]
+        if gated:
+            row.append("—" if r.conf_max_abs is None else f"{r.conf_max_abs:.3e}")
+        row += [f"{r.mean_abs_diff:.3e}", f"{r.cosine_sim:.6f}", status]
+        table.add_row(*row)
     console.print(table)
+    if gated:
+        console.print(
+            "[dim]conf max diff = max abs diff over confident queries "
+            "(score >= gate); divergence confined to junk queries does not fail.[/dim]"
+        )
 
 
 # --------------------------------------------------------------------------- commands
@@ -193,6 +199,11 @@ def verify(
     onnx: Path | None = typer.Option(None, "--onnx", help="ONNX model to check"),
     batches: str = typer.Option("1,4", "--batches", help="Comma-separated batch sizes"),
     atol: float = typer.Option(1e-3, "--atol", help="Max abs diff tolerance"),
+    conf_gate: float = typer.Option(
+        0.05,
+        "--conf-gate",
+        help="Queries with score below this (in either run) are judged by cosine only",
+    ),
     images: Path | None = typer.Option(
         None, "--images", help="Optional image dir for real inputs (default: seeded random)"
     ),
@@ -227,7 +238,7 @@ def verify(
 
             reference = adapter.run_pytorch(batch)
             candidate = predict(batch)
-            reports = compare_outputs(reference, candidate, atol=atol)
+            reports = compare_outputs(reference, candidate, atol=atol, conf_gate=conf_gate)
             console.print(f"[bold]batch = {n}[/bold]")
             _print_parity(reports)
             if not all(r.passed for r in reports):

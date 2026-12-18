@@ -1,0 +1,18 @@
+# Install once:  pre-commit install
+# Run manually:  pre-commit run --all-files
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8 # keep in sync with the `ruff` pin in pyproject [optional-dependencies].dev
+    hooks:
+      - id: ruff
+        args: [--fix]
+
+  - repo: local
+    hooks:
+      - id: pytest
+        name: pytest (CPU-only suite)
+        entry: pytest -q
+        language: system
+        pass_filenames: false
+        types: [python]
+        stages: [pre-push]

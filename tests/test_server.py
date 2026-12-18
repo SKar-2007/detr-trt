@@ -43,12 +43,17 @@ def test_health_is_always_ok():
 
 
 def test_predict_before_model_load_returns_503():
-    app = create_app(model="rfdetr-n")
+    # Use an id that can never resolve so the test is deterministic on both
+    # CPU-only installs (missing extra) and dev machines (torch installed).
+    app = create_app(model="no-such-model")
     with TestClient(app) as client:
         resp = client.post(
             "/predict", files={"file": ("img.png", _png_bytes(), "image/png")}
         )
         assert resp.status_code == 503
+        ready = client.get("/ready")
+        assert ready.status_code == 503
+        assert "no-such-model" in ready.json()["detail"]
 
 
 def test_predict_with_injected_backend_returns_json(fake_predict, fake_adapter):
@@ -94,3 +99,52 @@ def test_predict_rejects_non_image_payload(fake_predict, fake_adapter):
             "/predict", files={"file": ("img.png", b"not an image", "image/png")}
         )
         assert resp.status_code == 400
+
+
+class _SparseAdapter:
+    """RF-DETR-style: label index == COCO category id, names indexed by id."""
+
+    def spec(self):
+        raise NotImplementedError
+
+    def preprocess(self, images):
+        return np.zeros((len(images), 3, 32, 32), dtype=np.float32)
+
+    def postprocess(self, outputs, image_sizes):
+        return [
+            {
+                "boxes": np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+                "scores": np.array([0.97], dtype=np.float32),
+                "labels": np.array([17], dtype=np.int64),  # 17 == COCO "cat"
+            }
+        ]
+
+    def label_names(self):
+        from detr_trt.adapters.base import coco_sparse_label_names
+
+        return coco_sparse_label_names(90)
+
+    def coco_category_ids(self):
+        return tuple(range(91))
+
+
+def test_predict_sparse_labels_render_correct_name_and_category_id():
+    """Regression: label 17 must come back as cat/17, not horse/17 or cat/19."""
+    app = create_app(adapter=_SparseAdapter(), predict_fn=lambda b: {})
+    with TestClient(app) as client:
+        resp = client.post(
+            "/predict", files={"file": ("img.png", _png_bytes(), "image/png")}
+        )
+        assert resp.status_code == 200
+        det = resp.json()["detections"][0]
+        assert det["label"] == "cat"
+        assert det["category_id"] == 17
+        assert det["score"] == pytest.approx(0.97)
+
+        # The annotated PNG path must draw the same (correct) name.
+        resp = client.post(
+            "/predict",
+            params={"annotate": True},
+            files={"file": ("img.png", _png_bytes(), "image/png")},
+        )
+        assert resp.status_code == 200

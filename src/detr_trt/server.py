@@ -31,12 +31,33 @@ def _import_fastapi():
 
 
 def _label_names(adapter) -> tuple[str, ...]:
+    """Display names indexed by *model label* (not by COCO id)."""
+    if adapter is None:
+        return COCO80_LABELS
+    # Sparse-label-space adapters (RF-DETR) expose label_names() directly.
+    label_names = getattr(adapter, "label_names", None)
+    if callable(label_names):
+        try:
+            return tuple(label_names())
+        except Exception:  # noqa: BLE001 - fall through to the next source  # pragma: no cover
+            pass
     if hasattr(adapter, "class_labels"):
         try:
             return tuple(adapter.class_labels())
         except Exception:  # noqa: BLE001 - fall back to COCO-80 names  # pragma: no cover
             pass
     return COCO80_LABELS
+
+
+def _coco_ids(adapter) -> tuple[int, ...] | None:
+    """Adapter-declared model-label -> COCO category-id map, if any."""
+    getter = getattr(adapter, "coco_category_ids", None) if adapter is not None else None
+    if callable(getter):
+        try:
+            return tuple(int(c) for c in getter())
+        except Exception:  # noqa: BLE001 - category_id then falls back to raw label  # pragma: no cover
+            pass
+    return None
 
 
 def _load_backend(model: str, onnx_path: Path | None, engine_path: Path | None):
@@ -108,6 +129,7 @@ def create_app(
         "adapter": adapter,
         "backend": "injected" if predict_fn is not None else None,
         "labels": _label_names(adapter) if adapter is not None else None,
+        "coco_ids": _coco_ids(adapter),
         "error": None,
     }
 
@@ -121,6 +143,7 @@ def create_app(
             state["predict"] = predict
             state["backend"] = backend
             state["labels"] = _label_names(loaded_adapter)
+            state["coco_ids"] = _coco_ids(loaded_adapter)
         except Exception as exc:  # noqa: BLE001 - surfaced through /ready  # pragma: no cover
             state["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -167,10 +190,17 @@ def create_app(
         det = adapter.postprocess(outputs, [image.size])[0]
 
         labels = state["labels"]
+        coco_ids = state.get("coco_ids")
+
+        def _category_id(c: int) -> int:
+            if coco_ids is not None and 0 <= c < len(coco_ids):
+                return coco_ids[c]
+            return int(c)
+
         detections = [
             {
                 "label": labels[int(c)] if int(c) < len(labels) else str(int(c)),
-                "category_id": int(c),
+                "category_id": _category_id(int(c)),
                 "score": round(float(s), 5),
                 "bbox_xyxy": [round(float(v), 2) for v in box],
             }

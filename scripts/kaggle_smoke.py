@@ -38,17 +38,24 @@ SEED = 0
 
 def _check(title: str, reference: dict[str, np.ndarray], candidate: dict[str, np.ndarray]) -> bool:
     reports = compare_outputs(reference, candidate, atol=1e-3)
+    gated = any(r.conf_max_abs is not None for r in reports)
     table = rich.table.Table(title=title)
-    for col in ("output", "max abs diff", "mean abs diff", "cosine sim", "result"):
+    cols = ["output", "max abs diff"]
+    if gated:
+        cols.append("conf max diff")
+    cols += ["mean abs diff", "cosine sim", "result"]
+    for col in cols:
         table.add_column(col, justify="right")
     for r in reports:
-        table.add_row(
-            r.output_name,
-            f"{r.max_abs_diff:.3e}",
+        row = [r.output_name, f"{r.max_abs_diff:.3e}"]
+        if gated:
+            row.append("—" if r.conf_max_abs is None else f"{r.conf_max_abs:.3e}")
+        row += [
             f"{r.mean_abs_diff:.3e}",
             f"{r.cosine_sim:.6f}",
             "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]",
-        )
+        ]
+        table.add_row(*row)
     console.print(table)
     return all(r.passed for r in reports)
 

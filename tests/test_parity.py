@@ -54,3 +54,59 @@ def test_missing_candidate_output_raises():
     ref = _outputs()
     with pytest.raises(KeyError):
         compare_outputs(ref, {"dets": ref["dets"]})
+
+
+def _scored_outputs() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Reference/candidate pair: 1 confident query, 299 junk queries.
+
+    The candidate flips junk queries by a huge amount (score stays below the
+    gate on both sides) while the confident query is identical — the exact
+    signature of a TopK tie-break difference between backends.
+    """
+    rng = np.random.default_rng(0)
+    ref_logits = np.full((1, 300, 91), -8.0, dtype=np.float32)  # sigmoid ~3e-4
+    ref_logits[0, 0, 5] = 6.0  # the one confident query
+    ref_boxes = rng.normal(0, 0.2, (1, 300, 4)).astype(np.float32)
+
+    cand_logits = ref_logits.copy()
+    cand_logits[0, 10:] = -6.0  # junk flips by 2.0 abs, still sigmoid ~0.0025
+    cand_boxes = ref_boxes.copy()
+    cand_boxes[0, 10:] += 0.5  # junk boxes move enormously
+
+    return (
+        {"logits": ref_logits, "boxes": ref_boxes},
+        {"logits": cand_logits, "boxes": cand_boxes},
+    )
+
+
+def test_junk_query_divergence_does_not_fail():
+    ref, cand = _scored_outputs()
+    reports = compare_outputs(ref, cand, atol=1e-3, conf_gate=0.05)
+    for r in reports:
+        assert r.passed, r
+        # Raw metrics still expose the divergence.
+        if r.output_name == "logits":
+            assert r.max_abs_diff == pytest.approx(2.0, abs=1e-6)
+            assert r.conf_max_abs == pytest.approx(0.0)
+
+
+def test_confident_query_divergence_fails():
+    ref, cand = _scored_outputs()
+    # Perturb only the confident query (index 0).
+    cand["logits"][0, 0, 5] += 0.5
+    reports = compare_outputs(ref, cand, atol=1e-3, conf_gate=0.05)
+    logits_report = next(r for r in reports if r.output_name == "logits")
+    assert not logits_report.passed
+    assert logits_report.conf_max_abs == pytest.approx(0.5, abs=1e-6)
+    # boxes for the confident query are untouched -> still pass
+    boxes_report = next(r for r in reports if r.output_name == "boxes")
+    assert boxes_report.passed
+
+
+def test_outputs_without_score_signal_stay_strict():
+    # No score-named output -> no gating, strict atol applies everywhere.
+    ref = {"boxes": np.zeros((1, 50, 4), dtype=np.float32)}
+    cand = {"boxes": np.full((1, 50, 4), 0.5, dtype=np.float32)}
+    (report,) = compare_outputs(ref, cand, atol=1e-3)
+    assert report.conf_max_abs is None
+    assert not report.passed

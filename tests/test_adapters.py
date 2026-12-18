@@ -12,7 +12,9 @@ from detr_trt.adapters import available_models, extra_for, get_adapter
 from detr_trt.adapters.base import (
     COCO80_CATEGORY_IDS,
     COCO80_LABELS,
+    COCO_ID_TO_NAME,
     category_ids_from_names,
+    coco_sparse_label_names,
     decode_detr_outputs,
     sigmoid,
 )
@@ -133,3 +135,39 @@ def test_category_ids_from_names():
     assert category_ids_from_names(["person", "dog"]) == (1, 18)
     assert category_ids_from_names(["Person", "DOG"]) == (1, 18)
     assert category_ids_from_names(["some_defect"]) is None
+
+
+def test_coco80_name_at_slot_68_is_microwave():
+    """Regression: slot 68 used to read 'microphone'; COCO has no microphone."""
+    assert COCO80_LABELS[68] == "microwave"
+    assert COCO_ID_TO_NAME[COCO80_CATEGORY_IDS[68]] == "microwave"
+    # Every name must round-trip through the id -> name dict.
+    assert [COCO_ID_TO_NAME[c] for c in COCO80_CATEGORY_IDS] == list(COCO80_LABELS)
+
+
+def test_coco_sparse_label_names_indexed_by_category_id():
+    names = coco_sparse_label_names(90)
+    assert len(names) == 91
+    assert names[17] == "cat"      # label == COCO id for RF-DETR heads
+    assert names[75] == "remote"
+    assert names[90] == "toothbrush"
+    assert names[0] == ""          # background slot
+    assert names[12] == ""         # unused COCO id gap
+
+
+@pytest.mark.skipif(not TORCH_AVAILABLE, reason="torch not installed")
+def test_rfdetr_label_space_is_sparse_coco_ids():
+    """RF-DETR's declared label space, verified against rfdetr's own predict.
+
+    Constructing the adapter would download weights, so these unbound calls
+    are used instead — neither method touches instance state.
+    """
+    from detr_trt.adapters.rfdetr import RFDETRAdapter
+
+    # Identity over 0..90: the argmax over the 91-slot head is already the
+    # COCO category id (slot 17 = cat, slot 75 = remote). Returning the
+    # contiguous COCO80 table here silently maps cat -> sheep in mAP.
+    assert RFDETRAdapter.coco_category_ids(None) == tuple(range(91))
+    names = RFDETRAdapter.label_names(None)
+    assert names[17] == "cat"
+    assert names[75] == "remote"

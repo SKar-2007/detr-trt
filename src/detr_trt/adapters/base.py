@@ -83,10 +83,31 @@ COCO80_LABELS: tuple[str, ...] = (
     "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
     "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
     "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
-    "remote", "keyboard", "cell phone", "microphone", "oven", "toaster", "sink",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
     "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
     "toothbrush",
 )
+
+# COCO category id -> name (sparse: only the 80 thing classes exist).
+COCO_ID_TO_NAME: dict[int, str] = dict(
+    zip(COCO80_CATEGORY_IDS, COCO80_LABELS, strict=True)
+)
+
+
+def coco_sparse_label_names(max_coco_id: int = 90) -> tuple[str, ...]:
+    """Display names for models whose *label index is the COCO category id*.
+
+    RF-DETR's COCO-pretrained heads have 91 logit slots where slot ``i`` is
+    predicted as category id ``i`` (verified against ``rfdetr``'s own predict:
+    slot 17 = cat, slot 75 = remote). The returned tuple is indexed by that
+    slot: real categories carry their name, slot 0 and the unused id gaps
+    (12, 26, 29, ...) carry ``""``.
+    """
+    names = [""] * (max_coco_id + 1)
+    for cid, name in COCO_ID_TO_NAME.items():
+        if cid <= max_coco_id:
+            names[cid] = name
+    return tuple(names)
 
 
 def category_ids_from_names(labels: tuple[str, ...] | list[str]) -> tuple[int, ...] | None:
@@ -129,8 +150,11 @@ def decode_detr_outputs(
 
     Returns:
         One dict per image with ``boxes`` (xyxy pixels), ``scores``, and
-        ``labels`` as contiguous class indices. Dataset-specific id mapping
-        (e.g. COCO category ids) happens in ``eval/coco_map.py``.
+        ``labels`` in the model's *own label space* (contiguous indices for
+        D-FINE-style heads, COCO category ids directly for RF-DETR). The
+        adapter declares that space via ``coco_category_ids()`` /
+        ``class_labels()``; dataset-specific id mapping happens exactly once
+        in ``eval/coco_map.py``.
     """
     n, q, c = scores.shape
     if len(image_sizes) != n:

@@ -86,12 +86,16 @@ def resolve_category_ids(
     class_labels: tuple[str, ...] | list[str] | None = None,
     coco_ids: tuple[int, ...] | list[int] | None = None,
 ) -> tuple[int, ...]:
-    """Decide the contiguous-class-index -> COCO category-id mapping.
+    """Decide the model-label -> COCO category-id mapping.
 
     Priority:
-      1. an explicit ``coco_ids`` map from the adapter (RF-DETR),
+      1. an explicit ``coco_ids`` map from the adapter — it declares the
+         adapter's label space, which is authoritative (RF-DETR returns the
+         identity over 0..90 because its labels *are* COCO ids; D-FINE
+         returns the standard COCO-80 order),
       2. class *names* resolved against the ground-truth category names,
-      3. hard failure (an identity map would silently corrupt mAP).
+      3. hard failure (an identity map would silently corrupt mAP for
+         adapters that predict contiguous indices).
     """
     if coco_ids is not None:
         return tuple(int(c) for c in coco_ids)
@@ -222,11 +226,14 @@ def evaluate_dataset(
     coco_ids = None
     if hasattr(adapter, "coco_category_ids"):
         coco_ids = adapter.coco_category_ids()
-    # Prefer name-based resolution when labels are known: it is authoritative.
+    # The adapter's explicit label -> id map wins: it declares the model's
+    # label space (RF-DETR labels are COCO ids already; D-FINE labels are
+    # contiguous). Name resolution is the fallback for adapters that only
+    # expose class names.
     category_ids = resolve_category_ids(
         annotation_file,
-        class_labels=class_labels,
-        coco_ids=None if class_labels else coco_ids,
+        class_labels=class_labels if coco_ids is None else None,
+        coco_ids=coco_ids,
     )
 
     predictions: list[dict[str, Any]] = []
@@ -241,9 +248,9 @@ def evaluate_dataset(
         outputs = _as_numpy(predict_fn(batch))
         detections = adapter.postprocess(outputs, sizes)
 
-        # postprocess() returns *contiguous class indices*; map them to COCO ids
-        # exactly once, here. Indices beyond the mapping are the trailing
-        # "no-object" class of softmax-DETR heads and get dropped.
+        # Map labels to COCO category ids exactly once, here, using the
+        # adapter-declared label space. Labels beyond the mapping are
+        # background/no-object slots and get dropped.
         det: list[dict[str, np.ndarray]] = []
         for d in detections:
             labels = np.asarray(d["labels"], dtype=np.int64)

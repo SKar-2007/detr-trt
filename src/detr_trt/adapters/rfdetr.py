@@ -5,9 +5,9 @@ from pathlib import Path
 import numpy as np
 
 from detr_trt.adapters.base import (
-    COCO80_CATEGORY_IDS,
     BaseDetectorAdapter,
     ModelSpec,
+    coco_sparse_label_names,
     decode_detr_outputs,
     sigmoid,
 )
@@ -55,8 +55,22 @@ class RFDETRAdapter(BaseDetectorAdapter):
         )
 
     def coco_category_ids(self) -> tuple[int, ...]:
-        """RF-DETR heads emit contiguous COCO-80 class indices."""
-        return COCO80_CATEGORY_IDS
+        """RF-DETR COCO heads are *not* contiguous — label index = COCO id.
+
+        The head has 91 logit slots and the argmax over them is already the
+        sparse COCO category id (verified against ``rfdetr``'s own predict on
+        a real COCO image: slot 17 -> "cat", slot 75 -> "remote", and the
+        official code does ``COCO_CLASSES.get(int(class_id))`` directly).
+        So the label -> category-id map is the identity over 0..90; slot 0
+        and the id gaps are background slots that never match ground truth.
+        Returning the contiguous COCO80 table here would map cat(17) to
+        sheep(19) — a silent mAP corruption.
+        """
+        return tuple(range(91))
+
+    def label_names(self) -> tuple[str, ...]:
+        """Display names indexed by model label (label == COCO category id)."""
+        return coco_sparse_label_names(90)
 
     def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)

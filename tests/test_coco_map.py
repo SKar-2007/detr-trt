@@ -180,3 +180,102 @@ def test_evaluate_dataset_end_to_end(tiny_coco, batch_size: int):
     assert result.AP50 == pytest.approx(1.0, abs=1e-6)
     assert result.extra["predictions"] == 4
     assert result.seconds > 0
+
+
+class SparseLabelAdapter(BaseDetectorAdapter):
+    """RF-DETR-style adapter: model label index IS the COCO category id.
+
+    Deliberately exposes *no* ``class_labels()`` so the evaluator must use the
+    adapter's ``coco_category_ids()`` declaration (the identity over 0..90).
+    """
+
+    def spec(self) -> ModelSpec:
+        return ModelSpec(
+            name="sparse",
+            input_name="input",
+            input_height=32,
+            input_width=32,
+            output_names=("dets", "labels"),
+        )
+
+    def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
+        raise NotImplementedError
+
+    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+        raise NotImplementedError
+
+    def coco_category_ids(self) -> tuple[int, ...]:
+        return tuple(range(91))
+
+    def postprocess(
+        self, outputs: dict[str, np.ndarray], image_sizes: list[tuple[int, int]]
+    ) -> list[dict[str, np.ndarray]]:
+        out = []
+        for (w, h) in image_sizes:
+            out.append(
+                {
+                    "boxes": np.array([[10.0, 10.0, 50.0, 50.0]]),
+                    "scores": np.array([0.95]),
+                    # Raw argmax over a 91-slot COCO head: 17 == "cat".
+                    "labels": np.array([17]),
+                }
+            )
+        return out
+
+
+@pytest.fixture
+def cat_coco(tmp_path: Path) -> tuple[Path, Path]:
+    """One 100x100 image with a single ground-truth 'cat' (COCO id 17)."""
+    image_dir = tmp_path / "val2017"
+    ann_dir = tmp_path / "annotations"
+    image_dir.mkdir(parents=True)
+    ann_dir.mkdir(parents=True)
+    Image.new("RGB", (100, 100), (90, 70, 60)).save(image_dir / "000000000001.jpg")
+    gt = {
+        "images": [
+            {"id": 1, "file_name": "000000000001.jpg", "width": 100, "height": 100}
+        ],
+        "annotations": [
+            {
+                "id": 1,
+                "image_id": 1,
+                "category_id": 17,
+                "bbox": [10.0, 10.0, 40.0, 40.0],
+                "area": 1600.0,
+                "iscrowd": 0,
+            }
+        ],
+        "categories": [{"id": 17, "name": "cat"}],
+    }
+    ann_file = ann_dir / "instances_val2017.json"
+    ann_file.write_text(json.dumps(gt))
+    return image_dir, ann_file
+
+
+def test_sparse_labels_map_to_same_category_id(cat_coco):
+    """Regression: RF-DETR label 17 must stay category 17 (cat), not COCO80[17]=19.
+
+    The adapter declares its label space via coco_category_ids(); the evaluator
+    must use that map and not remap through the contiguous COCO-80 table.
+    """
+    image_dir, ann = cat_coco
+    result = evaluate_dataset(
+        SparseLabelAdapter(),
+        _predict,
+        image_dir=image_dir,
+        annotation_file=ann,
+        batch_size=1,
+    )
+    # A wrong map (label 17 -> 19) would leave the only category without any
+    # detection, so AP could never be perfect.
+    assert result.AP == pytest.approx(1.0, abs=1e-6)
+    assert result.AP50 == pytest.approx(1.0, abs=1e-6)
+    assert result.extra["predictions"] == 1
+
+
+def test_resolve_category_ids_explicit_map_wins_over_names(tiny_coco):
+    """coco_ids must beat class_labels: it declares the actual label space."""
+    _, ann = tiny_coco
+    assert resolve_category_ids(
+        ann, class_labels=("person",), coco_ids=tuple(range(91))
+    ) == tuple(range(91))

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+* **Label-space double mapping (silent mAP corruption).** RF-DETR's COCO head
+  has 91 logit slots whose argmax is already the sparse COCO category id
+  (verified against `rfdetr`'s own predict: slot 17 = cat, slot 75 = remote),
+  but the evaluator remapped it through the contiguous COCO-80 table — cat(17)
+  scored as sheep(19), and slots >= 80 crashed. Adapters now declare their own
+  label space (`coco_category_ids()` returns the identity over 0..90 for
+  RF-DETR), the evaluator uses that declaration instead of re-deriving it from
+  names, and the demo server renders sparse labels with the right names and
+  category ids. Regression tests: `test_sparse_labels_map_to_same_category_id`,
+  `test_rfdetr_label_space_is_sparse_coco_ids`,
+  `test_predict_sparse_labels_render_correct_name_and_category_id`.
+* **`COCO80_LABELS[68]` typo** — `microphone` is not a COCO category; it is
+  `microwave` (cross-checked against Roboflow's `COCO_CLASS_NAMES`).
+* **D-FINE adapter pointed at non-existent HF repos.** `PekingU/DFINE-Object-Detection-*`
+  returns 401/404; the native-transformers checkpoints live at
+  `ustc-community/dfine-{nano,small,medium,large}-coco` (`architectures:
+  ["DFineForObjectDetection"]`, 80 contiguous labels in standard COCO order —
+  verified against their `config.json`). Export also now pins `dynamo=False`
+  (Torch >= 2.6 defaults to the onnxscript exporter) and reads `pred_boxes`
+  instead of the non-existent `output.boxes`.
+* **Parity check now judges confident detections.** DETR decoders contain
+  discrete selections over near-tied scores; ONNX Runtime and PyTorch break
+  such ties differently, so junk queries (score < 0.05) can swap boxes
+  entirely while every confident detection matches to ~1e-5 — previously this
+  failed `detr-trt verify` wholesale. `compare_outputs` now gates both atol
+  and cosine on queries whose score reaches `--conf-gate` (default 0.05, the
+  conventional detection threshold) in either run; raw metrics are still
+  reported, and divergence on confident queries still fails hard.
+
 ### Added
 
 * **TensorRT builder** (`detr-trt build`): dynamic-batch optimization profiles

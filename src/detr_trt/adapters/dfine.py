@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from detr_trt.adapters.base import (
+    COCO80_CATEGORY_IDS,
     BaseDetectorAdapter,
     ModelSpec,
-    category_ids_from_names,
     decode_detr_outputs,
     sigmoid,
 )
@@ -30,11 +30,15 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised on CPU-only i
         'The D-FINE adapter needs PyTorch. Install it with: pip install "detr-trt[dfine]"'
     ) from exc
 
+# Verified against the HF API (2026-12): PekingU/DFINE-Object-Detection-* does
+# not exist; these are the native-transformers D-FINE COCO checkpoints
+# (architectures: ["DFineForObjectDetection"], 80 contiguous labels in the
+# standard COCO order with VOC-style synonyms, e.g. "motorbike").
 DFINE_VARIANTS: dict[str, str] = {
-    "dfine-n": "PekingU/DFINE-Object-Detection-n",
-    "dfine-s": "PekingU/DFINE-Object-Detection-s",
-    "dfine-m": "PekingU/DFINE-Object-Detection-m",
-    "dfine-l": "PekingU/DFINE-Object-Detection-l",
+    "dfine-n": "ustc-community/dfine-nano-coco",
+    "dfine-s": "ustc-community/dfine-small-coco",
+    "dfine-m": "ustc-community/dfine-medium-coco",
+    "dfine-l": "ustc-community/dfine-large-coco",
 }
 
 
@@ -107,7 +111,8 @@ class DFineAdapter(BaseDetectorAdapter):
 
             def forward(self, pixel_values):
                 out = self.model(pixel_values=pixel_values)
-                return out.logits, out.boxes
+                # HF names the field pred_boxes; we export it as "boxes".
+                return out.logits, out.pred_boxes
 
         wrapper = _ExportWrapper(self.model.eval())
         dummy = torch.zeros(1, 3, spec.input_height, spec.input_width)
@@ -127,6 +132,10 @@ class DFineAdapter(BaseDetectorAdapter):
                 output_names=["logits", "boxes"],
                 dynamic_axes=dynamic_axes,
                 opset_version=17,
+                # Torch 2.6+ defaults to the dynamo exporter, which needs the
+                # optional `onnxscript` package. RF-DETR's own exporter pins
+                # the TorchScript path too — same graph style, no extra dep.
+                dynamo=False,
             )
         return output_path
 
@@ -137,7 +146,7 @@ class DFineAdapter(BaseDetectorAdapter):
         out = self.model(pixel_values=tensor)
         return {
             "logits": out.logits.detach().cpu().numpy(),
-            "boxes": out.boxes.detach().cpu().numpy(),
+            "boxes": out.pred_boxes.detach().cpu().numpy(),
         }
 
     def postprocess(
@@ -153,10 +162,12 @@ class DFineAdapter(BaseDetectorAdapter):
         )
 
     def coco_category_ids(self) -> tuple[int, ...]:
-        """Map ``id2label`` names onto COCO ids; falls back to contiguous ids.
+        """Contiguous label -> COCO id via the standard COCO-80 order.
 
-        The COCO evaluator (``eval/coco_map.py``) re-resolves names against the
-        ground-truth annotation file when available, which is authoritative.
+        The ``ustc-community/dfine-*-coco`` checkpoints use 80 contiguous
+        labels whose order matches ``COCO80_CATEGORY_IDS`` exactly (verified
+        against their ``id2label``). Name-based lookup is deliberately *not*
+        used: their names carry VOC synonyms ("motorbike", "aeroplane",
+        "sofa") that do not appear in COCO annotation files.
         """
-        labels = self.class_labels()
-        return category_ids_from_names(labels) or tuple(range(len(labels)))
+        return COCO80_CATEGORY_IDS

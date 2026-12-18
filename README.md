@@ -60,7 +60,7 @@ detr-trt build --onnx artifacts/inference_model.onnx \
                --out artifacts/rfdetr_n_fp16.engine \
                --fp16 --pin-layernorm --min-batch 1 --opt-batch 4 --max-batch 8
 
-# 3. Verify the engine against eager PyTorch (max abs diff + cosine similarity)
+# 3. Verify the engine against eager PyTorch (confident-query max abs diff + cosine)
 detr-trt verify --model rfdetr-n --engine artifacts/rfdetr_n_fp16.engine --batches 1,4
 
 # 4. Benchmark it (CUDA events: p50 / p95 / p99 / FPS)
@@ -126,6 +126,44 @@ make docker-demo
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    CLI["<b>detr-trt CLI</b><br/>export · build · verify · bench · map · serve"]
+
+    subgraph adapters["adapters/ — one file per model family"]
+        RF["RFDETRAdapter<br/>rfdetr-n/s/m/l"]
+        DF["DFineAdapter<br/>dfine-n/s/m/l"]
+        BASE["<b>BaseDetectorAdapter</b><br/>spec · export_onnx · run_pytorch · postprocess"]
+        RF -.implements.-> BASE
+        DF -.implements.-> BASE
+    end
+
+    subgraph backends["interchangeable backends"]
+        PT["PyTorch<br/>(reference)"]
+        ORT["ONNX Runtime"]
+        TRT["TensorRT 10<br/>execute_async_v3"]
+    end
+
+    subgraph trt["trt/"]
+        BLD["builder.py<br/>dynamic profile + FP32 LayerNorm pin"]
+        RNR["runner.py<br/>CUDA-event p50/p95/p99"]
+        BLD --> RNR
+    end
+
+    subgraph evaluation["eval/"]
+        PAR["parity.py<br/>max abs diff + cosine"]
+        MAP["coco_map.py<br/>single-artifact AP"]
+    end
+
+    CLI --> adapters
+    adapters --> PT & ORT
+    CLI --> BLD
+    ORT --> TRT
+    PT & ORT & TRT --> PAR
+    TRT --> MAP
+    TRT --> RNR
+```
+
 ```
 src/detr_trt/
 ├── adapters/
@@ -173,8 +211,14 @@ The builder/runner use only the post-10.x tensor-name API:
   with a clear error rather than silently mis-run.
 * **Benchmark numbers above are placeholders** until someone runs `kaggle_smoke.py`
   and opens a PR with real T4 / RTX 4090 / Jetson Orin rows.
-* **D-FINE export is experimental**: it relies on `transformers` shipping
-  `DFineForObjectDetection`; the HF repo id is overridable via `DFineAdapter(repo_id=...)`.
+* **D-FINE export is validated on CPU** (`dfine-s`: export + PyTorch/ONNX
+  parity at batch 1/4 pass against `ustc-community/dfine-*-coco`); its mAP
+  row still needs a real COCO run (tracked in issue #6). TensorRT builds for
+  both families need a GPU.
+* Parity (`detr-trt verify`) judges *confident* detections: divergence is
+  confined to queries below the 0.05 reporting threshold (a known TopK
+  tie-break difference between ONNX Runtime and PyTorch) and reported as
+  `conf max diff` instead of failing the run — see `eval/parity.py`.
 * **Segmentation (RF-DETR-Seg) and edge backends (ExecuTorch/CoreML/WebGPU)** are
   deliberately out of scope for now — each is an independent PR against the adapter
   contract.
