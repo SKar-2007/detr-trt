@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in detr-trt failed — a traceback, wrong numbers, or a build error
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. The fastest way to get a fix is a **full traceback**
+        plus what you were trying to run.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Expected vs actual behaviour.
+      placeholder: "detr-trt build should have produced an engine, but..."
+    validations:
+      required: true
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Command + traceback / log
+      render: shell
+      placeholder: |
+        $ detr-trt build --onnx artifacts/inference_model.onnx --out artifacts/x.engine --fp16 --pin-layernorm
+        Traceback (most recent call last):
+          ...
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model id
+      placeholder: "rfdetr-n / dfine-s / ..."
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - ONNX Runtime (CPU)
+        - ONNX Runtime (CUDA)
+        - TensorRT (GPU)
+        - PyTorch (reference)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, GPU, driver, CUDA, TensorRT, python and package versions.
+      placeholder: "Ubuntu 22.04 / T4 / CUDA 12.2 / TRT 10.4 / python 3.11 / rfdetr 1.6"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Links to a Kaggle notebook or a failing ONNX file help a lot.

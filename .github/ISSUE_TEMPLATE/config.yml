@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & discussion
+    url: https://github.com/SKar-2007/detr-trt/discussions
+    about: Ask usage questions (Kaggle setup, engine build errors, mAP numbers) before opening an issue.
+  - name: Contributing guide
+    url: https://github.com/SKar-2007/detr-trt/blob/main/CONTRIBUTING.md
+    about: How to add a detector adapter or backend in one file.

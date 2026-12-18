@@ -1,0 +1,40 @@
+name: Feature request
+description: A new detector, backend, hardware target, or CLI improvement
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of change is this?
+      options:
+        - New detector adapter
+        - New export/runtime backend (INT8, CoreML, ExecuTorch, WebGPU, ...)
+        - New hardware benchmark rows
+        - CLI / DX improvement
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does it solve?
+      description: "What are you trying to deploy, and what blocks you today?"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: |
+        For a new adapter, sketch the `BaseDetectorAdapter` methods you would
+        implement (see CONTRIBUTING.md) and the pip extra it would need.
+    validations:
+      required: true
+  - type: checkboxes
+    id: pr
+    attributes:
+      label: Are you willing to open a PR?
+      options:
+        - label: Yes, I can send a PR for this.
+        - label: I can test/review a PR but not write one.
