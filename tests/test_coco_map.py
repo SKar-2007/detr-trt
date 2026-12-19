@@ -40,7 +40,7 @@ class FixedBoxAdapter(BaseDetectorAdapter):
     def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
         raise NotImplementedError
 
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
         raise NotImplementedError
 
     def class_labels(self) -> tuple[str, ...]:
@@ -201,7 +201,7 @@ class SparseLabelAdapter(BaseDetectorAdapter):
     def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
         raise NotImplementedError
 
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
         raise NotImplementedError
 
     def coco_category_ids(self) -> tuple[int, ...]:

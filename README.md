@@ -44,7 +44,7 @@ torch, TensorRT, or pycocotools until you actually call into it.
 | `rfdetr` | RF-DETR Nano/Small/Medium/Large (Apache-2.0) |
 | `dfine` | D-FINE via Hugging Face `transformers` |
 | `onnx` | ONNX export + ONNX Runtime reference backend |
-| `tensorrt` | TensorRT 10.x engine build + CUDA-event benchmarking |
+| `tensorrt` | TensorRT 10.x (`>=10.4,<11`) engine build + CUDA-event benchmarking |
 | `eval` | `pycocotools` single-artifact mAP |
 | `server` | FastAPI demo service |
 | `dev` | `pytest`, `ruff` |
@@ -203,6 +203,15 @@ The builder/runner use only the post-10.x tensor-name API:
 | `context.set_binding_address` | `context.set_tensor_address` |
 | `engine.execute_async_v2` | `context.execute_async_v3` |
 
+**Why `<11`:** TensorRT 11 supports *only strongly-typed networks* — it removed
+`BuilderFlag.FP16`, `OBEY_PRECISION_CONSTRAINTS`, `ILayer.precision`, and
+`platform_has_fast_fp16`, moving precision into the model graph (NVIDIA's
+10.x → 11.x migration guide, "Precision Control"). The FP16 +
+LayerNorm-pinning path here targets the TensorRT 10.x builder flags, so the
+extra pins `tensorrt>=10.4,<11`. On 11.x `build_engine` does not crash: it
+builds a valid FP32 engine and prints how to get FP16 back (graph-level
+FP16 is tracked as its own issue).
+
 ## Limitations & next steps
 
 * **INT8 is not implemented** — a static calibration workflow with an AP-drop report
@@ -219,6 +228,13 @@ The builder/runner use only the post-10.x tensor-name API:
   confined to queries below the 0.05 reporting threshold (a known TopK
   tie-break difference between ONNX Runtime and PyTorch) and reported as
   `conf max diff` instead of failing the run — see `eval/parity.py`.
+  An entry passes when `diff <= atol + rtol*|reference|` (default
+  `1e-3 + 1e-3*|ref|`): fp32 cross-kernel noise scales with magnitude
+  (~4e-4 relative, measured eager-vs-ORT on RF-DETR logits), so a fixed
+  absolute tolerance alone would fail large logits at identical relative
+  divergence. Both backends also run on the *same device* (ONNX parity is
+  CPU-vs-CPU) — CUDA-eager vs CPU-ORT noise measured 4.4e-3 on a T4 where
+  the same-device check measured 9.1e-5.
 * **Segmentation (RF-DETR-Seg) and edge backends (ExecuTorch/CoreML/WebGPU)** are
   deliberately out of scope for now — each is an independent PR against the adapter
   contract.

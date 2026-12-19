@@ -37,6 +37,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and cosine on queries whose score reaches `--conf-gate` (default 0.05, the
   conventional detection threshold) in either run; raw metrics are still
   reported, and divergence on confident queries still fails hard.
+* **Kaggle T4 crash: `Builder.platform_has_fast_fp16` (AttributeError).**
+  Some `tensorrt` wheels (including `tensorrt>=10.4` on Kaggle) no longer
+  expose that attribute, so `build_engine` died before producing any engine.
+  The capability probe is now feature-detected (`getattr(..., True)`) with a
+  regression test built on a fake binding that lacks the attribute.
+* **Kaggle T4 crash (second site): TensorRT 11 removed the precision flags.**
+  `pip install "tensorrt>=10.4"` resolves to 11.x today, and TensorRT 11
+  supports *only strongly-typed networks* — `BuilderFlag.FP16`,
+  `OBEY_PRECISION_CONSTRAINTS`, `ILayer.precision` and `platform_has_fast_fp16`
+  are gone (NVIDIA 10.x → 11.x migration guide). `build_engine` now
+  feature-detects both worlds: 10.x gets the FP16 + LayerNorm-pinning path,
+  11.x creates a strongly-typed network, builds a valid FP32 engine and
+  prints how to get FP16 back instead of raising `AttributeError`. The
+  `tensorrt` extra is pinned `>=10.4,<11` (the builder-flag path this project
+  targets), and `pin_normalization_layers` tolerates bindings without
+  `ILayer.precision`.
+* **Parity reference ran on a different device than the candidate.**
+  On Kaggle the RF-DETR reference stayed on CUDA while ONNX Runtime ran
+  CPU-only, and cross-device noise (measured 4.4e-3 confident max on a T4
+  vs 9.1e-5 same-device) failed batch-4 parity at `atol=1e-3`. Adapters now
+  accept `run_pytorch(..., device=...)`, `verify` pins the reference to the
+  candidate's execution provider (`cpu` for ONNX Runtime), and
+  `kaggle_smoke` stage 2 runs CPU-vs-CPU.
+* **Parity tolerance is now relative as well as absolute.**
+  `compare_outputs` judges each entry with `atol + rtol*|reference|`
+  (numpy `allclose` semantics, `--rtol` default 1e-3): fp32 cross-kernel
+  noise scales with magnitude (~4e-4 relative, measured eager-vs-ORT on
+  RF-DETR logits — a 1.8e-3 diff on a -4.4 logit with zero argmax flips),
+  so a fixed absolute atol alone failed large logits at identical relative
+  divergence while under-testing small ones. Synthetic parity inputs are
+  also generated in the model's own normalized input range
+  (`synthetic_batch`) instead of raw Gaussian noise.
 
 ### Added
 

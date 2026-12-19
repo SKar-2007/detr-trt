@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -171,3 +172,111 @@ def test_rfdetr_label_space_is_sparse_coco_ids():
     names = RFDETRAdapter.label_names(None)
     assert names[17] == "cat"
     assert names[75] == "remote"
+
+
+# ----------------------------------------------------- parity device control
+def test_run_pytorch_accepts_device_keyword(fake_adapter):
+    """``device`` is part of the adapter contract: parity pins both backends."""
+    out = fake_adapter.run_pytorch(np.zeros((1, 3, 32, 32), np.float32), device="cpu")
+    assert out["dets"].shape == (1, 100, 4)
+
+
+def test_synthetic_batch_sits_in_normalized_image_range(fake_adapter):
+    """Synthetic inputs must land where real preprocessed images do.
+
+    Raw ``standard_normal`` noise is OOD: it inflates activations (shrinking
+    the parity error margin) and rarely produces the confident detections that
+    mAP is decided on.
+    """
+    from detr_trt.adapters.base import synthetic_batch
+
+    spec = fake_adapter.spec()
+    batch = synthetic_batch(spec, 3, np.random.default_rng(0))
+    assert batch.shape == (3, 3, spec.input_height, spec.input_width)
+    assert batch.dtype == np.float32
+    # ImageNet-normalized [0, 1] pixels span about [-2.1, 2.6].
+    assert batch.min() >= -2.2
+    assert batch.max() <= 2.7
+    # Deterministic for a fixed seed (Kaggle smoke and CLI verify must agree).
+    np.testing.assert_array_equal(batch, synthetic_batch(spec, 3, np.random.default_rng(0)))
+
+
+@pytest.mark.skipif(not TORCH_AVAILABLE, reason="torch not installed")
+def test_rfdetr_run_pytorch_moves_model_to_requested_device():
+    """Regression: on a T4 the reference ran on CUDA while ONNX Runtime ran on
+    CPU (only CPUExecutionProvider shipped), and the cross-device fp32 noise —
+    4.4e-3 conf max diff at batch 4 — alone failed parity where the same-device
+    comparison measured 9.1e-5. ``device`` must actually move the model.
+    """
+    import torch
+
+    from detr_trt.adapters.rfdetr import RFDETRAdapter
+
+    class SpyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(2, 2)  # parameters() must be non-empty
+            self.to_calls: list = []
+
+        def to(self, *args, **kwargs):
+            self.to_calls.append(args[0] if args else kwargs)
+            return super().to(*args, **kwargs)
+
+        def forward(self, x):
+            n = x.shape[0]
+            return {
+                "pred_boxes": torch.zeros(n, 4, 4, device=x.device),
+                "pred_logits": torch.zeros(n, 4, 91, device=x.device),
+            }
+
+    class Stub:  # duck-typed adapter: only the attributes run_pytorch touches
+        def __init__(self):
+            self.module = SpyModule()
+
+        def _torch_model(self):
+            return self.module
+
+    stub = Stub()
+    batch = np.zeros((1, 3, 8, 8), dtype=np.float32)
+
+    out = RFDETRAdapter.run_pytorch(stub, batch)  # device=None: leave it alone
+    assert stub.module.to_calls == []
+    assert set(out) == {"dets", "labels"}
+    assert out["labels"].shape == (1, 4, 91)
+
+    RFDETRAdapter.run_pytorch(stub, batch, device="cpu")  # explicit: pin it
+    assert stub.module.to_calls == ["cpu"]
+
+
+@pytest.mark.skipif(not TORCH_AVAILABLE, reason="torch not installed")
+def test_dfine_run_pytorch_moves_model_to_requested_device():
+    """Same device contract for the second adapter (the plugin generalizes)."""
+    import torch
+
+    from detr_trt.adapters.dfine import DFineAdapter
+
+    class SpyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(2, 2)
+            self.to_calls: list = []
+
+        def to(self, *args, **kwargs):
+            self.to_calls.append(args[0] if args else kwargs)
+            return super().to(*args, **kwargs)
+
+        def forward(self, pixel_values=None):
+            n = pixel_values.shape[0]
+            return SimpleNamespace(
+                logits=torch.zeros(n, 4, 80),
+                pred_boxes=torch.zeros(n, 4, 4),
+            )
+
+    stub = SimpleNamespace(model=SpyModel())
+    batch = np.zeros((1, 3, 8, 8), dtype=np.float32)
+
+    assert set(DFineAdapter.run_pytorch(stub, batch)) == {"logits", "boxes"}
+    assert stub.model.to_calls == []
+
+    DFineAdapter.run_pytorch(stub, batch, device="cpu")
+    assert stub.model.to_calls == ["cpu"]

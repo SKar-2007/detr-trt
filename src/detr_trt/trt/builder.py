@@ -11,6 +11,13 @@ graph while staying faithful to the FP32 baseline.
 TensorRT 10 removed the legacy ``execute_async_v2`` / ``set_binding_shape`` APIs;
 everything here targets the v3 tensor-name API (``set_input_shape`` /
 ``set_tensor_address`` / ``execute_async_v3``).
+
+TensorRT 11 supports only *strongly-typed* networks and removed the FP16 /
+``OBEY_PRECISION_CONSTRAINTS`` builder flags and ``ILayer.precision`` (precision
+now lives in the model graph). This module feature-detects both worlds: 10.x
+gets the FP16 + LayerNorm-pinning path below, 11.x builds a valid FP32 engine
+and prints how to get FP16 back (``pip install "tensorrt>=10.4,<11"``) instead
+of crashing on the removed symbols.
 """
 
 from __future__ import annotations
@@ -101,10 +108,22 @@ def pin_normalization_layers(network, verbose: bool = True) -> int:
         )
         if not is_norm:
             continue
+        if not hasattr(layer, "precision"):
+            # TensorRT 11 removed ILayer.precision (strongly-typed networks:
+            # precision is declared in the model graph, see "Precision Control"
+            # in the TensorRT docs). Reachable only when called directly on 11.x.
+            if verbose:
+                print(
+                    "[detr-trt] Warning: this TensorRT removed ILayer.precision; "
+                    "normalization layers cannot be pinned here. Declare FP32 on "
+                    'the graph instead, or install "tensorrt>=10.4,<11".'
+                )
+            return pinned
         layer.precision = trt.float32
-        for out_idx in range(layer.num_outputs):
-            if layer.get_output(out_idx) is not None:
-                layer.set_output_type(out_idx, trt.float32)
+        if hasattr(layer, "set_output_type"):
+            for out_idx in range(layer.num_outputs):
+                if layer.get_output(out_idx) is not None:
+                    layer.set_output_type(out_idx, trt.float32)
         pinned += 1
     if verbose:
         print(f"[detr-trt] Pinned {pinned} normalization layer(s) to FP32.")
@@ -158,11 +177,25 @@ def build_engine(
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
 
-    # EXPLICIT_BATCH is a no-op (and deprecated) in TensorRT 10; guard for both.
+    # TensorRT 11 supports *only* strongly-typed networks: the precision
+    # builder flags (FP16, OBEY_PRECISION_CONSTRAINTS) and ILayer.precision
+    # were removed, and precision must be declared in the model graph instead
+    # (NVIDIA "10.x -> 11.x" migration guide; docs page "Precision Control").
+    # Feature-detect rather than parse versions: the FP16 flag exists exactly
+    # on the classic builder-flag path this project targets (TensorRT 10.x).
+    fp16_flag = getattr(trt.BuilderFlag, "FP16", None)
+    strongly_typed_only = fp16_flag is None
+
     flags = 0
-    explicit = getattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH", None)
-    if explicit is not None:
-        flags = 1 << int(explicit)
+    if strongly_typed_only:
+        strongly = getattr(trt.NetworkDefinitionCreationFlag, "STRONGLY_TYPED", None)
+        if strongly is not None:
+            flags = 1 << int(strongly)
+    else:
+        # EXPLICIT_BATCH is a no-op (and deprecated) in TensorRT 10; guard for both.
+        explicit = getattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH", None)
+        if explicit is not None:
+            flags = 1 << int(explicit)
     network = builder.create_network(flags)
     parser = trt.OnnxParser(network, logger)
 
@@ -184,10 +217,26 @@ def build_engine(
     )
     config.add_optimization_profile(profile)
 
-    if fp16 and builder.platform_has_fast_fp16:
-        config.set_flag(trt.BuilderFlag.FP16)
+    # ``platform_has_fast_fp16`` exists on classic IBuilder bindings, but some
+    # wheels no longer expose it (a Kaggle T4 run died with ``'tensorrt_
+    # bindings.tensorrt.Builder' object has no attribute
+    # 'platform_has_fast_fp16'`` before producing any engine). Treat an unknown
+    # platform as FP16-capable: the flag below is what actually matters, and
+    # LayerNorm pinning keeps the risky layers honest either way.
+    fast_fp16 = bool(getattr(builder, "platform_has_fast_fp16", True))
+    if fp16 and strongly_typed_only:
+        print(
+            "[detr-trt] Warning: this TensorRT removed the FP16 builder flag "
+            "(strongly-typed networks only; precision must live in the model "
+            "graph). Building an FP32 engine — install \"tensorrt>=10.4,<11\" "
+            "for FP16 + LayerNorm pinning."
+        )
+    elif fp16 and fast_fp16:
+        config.set_flag(fp16_flag)
         if pin_layernorm_fp32:
-            config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+            obey = getattr(trt.BuilderFlag, "OBEY_PRECISION_CONSTRAINTS", None)
+            if obey is not None:
+                config.set_flag(obey)
             pin_normalization_layers(network)
     elif fp16:
         print("[detr-trt] Warning: platform has no fast FP16; building FP32 engine.")

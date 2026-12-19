@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-__all__ = ["OnnxRunner"]
+__all__ = ["OnnxRunner", "cpu_parity_runner"]
 
 
 class OnnxRunner:
@@ -47,3 +47,17 @@ class OnnxRunner:
 
     # Alias so ONNX and TensorRT backends are interchangeable in eval code.
     infer_numpy = infer
+
+
+def cpu_parity_runner(onnx_path: Path, verbose: bool = False) -> OnnxRunner:
+    """ONNX session pinned to the CPU execution provider for parity checks.
+
+    Parity must run both backends on one device. A CUDA-eager reference vs a
+    CPU-only ORT session (the default on Kaggle, where the ``onnxruntime``
+    wheel ships no CUDA EP) mixes fp32 accumulation orders across devices and
+    measured 4.4e-3 conf max diff at batch 4 where the same-device comparison
+    measured 9.1e-5 — i.e. the device gap alone exceeded ``atol``. The CPU EP
+    exists on every machine, so pinning both sides to CPU keeps the check
+    identical on laptops, CI, and T4 notebooks.
+    """
+    return OnnxRunner(onnx_path, prefer_cuda=False, verbose=verbose)

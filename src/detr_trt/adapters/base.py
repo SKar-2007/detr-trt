@@ -31,7 +31,15 @@ class BaseDetectorAdapter(ABC):
     def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path: ...
 
     @abstractmethod
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]: ...
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
+        """Run eager PyTorch on ``device`` (``None`` keeps the model where it is).
+
+        ``device`` exists so parity checks can pin *both* backends to one
+        device. Comparing a CUDA-eager reference against a CPU-only ONNX
+        Runtime session mixes fp32 accumulation orders across devices: that
+        noise alone measured 4.4e-3 conf max diff on a T4 where the same
+        comparison on a single device measured 9.1e-5 — larger than ``atol``.
+        """
 
     @abstractmethod
     def postprocess(
@@ -61,6 +69,21 @@ class BaseDetectorAdapter(ABC):
             arr = arr.transpose(2, 0, 1)  # HWC -> CHW
             arrays.append((arr - mean) / std)
         return np.stack(arrays, axis=0)  # NCHW
+
+
+def synthetic_batch(spec: ModelSpec, n: int, rng: np.random.Generator) -> np.ndarray:
+    """Deterministic synthetic inputs placed in the model's own input range.
+
+    Uniform "pixels" pushed through ``spec``'s normalization land where real
+    preprocessed images do (roughly [-2.1, 2.6] for ImageNet stats). That
+    matters for parity: raw ``standard_normal`` noise is out of distribution,
+    inflates activations (and therefore the fp32 error margin) and rarely
+    produces confident detections — the queries mAP is actually decided on.
+    """
+    pixels = rng.uniform(0.0, 1.0, (n, 3, spec.input_height, spec.input_width))
+    mean = np.array(spec.mean, dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.array(spec.std, dtype=np.float32).reshape(1, 3, 1, 1)
+    return ((pixels - mean) / std).astype(np.float32)
 
 
 # COCO 80-class contiguous index -> COCO category id (the standard gap-y map).

@@ -110,3 +110,39 @@ def test_outputs_without_score_signal_stay_strict():
     (report,) = compare_outputs(ref, cand, atol=1e-3)
     assert report.conf_max_abs is None
     assert not report.passed
+
+
+def test_relative_gate_tolerates_magnitude_scaled_fp32_noise():
+    """Regression from the first real T4 run: 1.8e-3 on a -4.4 logit.
+
+    Measured eager-CPU vs ORT-CPU on RF-DETR with zero argmax flips — pure
+    fp32 cross-kernel noise at ~4e-4 relative. A fixed absolute atol (1e-3)
+    failed this even though the graphs match; ``atol + rtol*|ref|`` passes it.
+    """
+    ref_logits = np.full((1, 300, 91), -8.0, dtype=np.float32)
+    ref_logits[0, 0, 5] = 6.0  # the one confident query
+    ref_logits[0, 0, 22] = -4.4  # large-magnitude loser class inside it
+    cand_logits = ref_logits.copy()
+    cand_logits[0, 0, 22] += 1.8e-3
+
+    (report,) = compare_outputs(
+        {"logits": ref_logits}, {"logits": cand_logits}, atol=1e-3, rtol=1e-3
+    )
+    assert report.conf_max_abs == pytest.approx(1.8e-3, abs=1e-6)
+    assert report.passed  # 1.8e-3 <= 1e-3 + 1e-3 * 4.4 = 5.4e-3
+    assert report.cosine_sim >= 0.999
+
+
+def test_relative_gate_still_fails_small_magnitude_divergence():
+    """Same 1.8e-3 diff where |reference| is tiny -> tolerance stays ~atol."""
+    ref_logits = np.full((1, 300, 91), -8.0, dtype=np.float32)
+    ref_logits[0, 0, 5] = 6.0  # confident query so the gate applies
+    ref_logits[0, 0, 30] = -0.001
+    cand_logits = ref_logits.copy()
+    cand_logits[0, 0, 30] += 1.8e-3
+
+    (report,) = compare_outputs(
+        {"logits": ref_logits}, {"logits": cand_logits}, atol=1e-3, rtol=1e-3
+    )
+    assert report.conf_max_abs == pytest.approx(1.8e-3, abs=1e-6)
+    assert not report.passed  # 1.8e-3 > 1e-3 + 1e-6

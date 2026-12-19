@@ -107,10 +107,16 @@ class RFDETRAdapter(BaseDetectorAdapter):
         return inner.eval()
 
     @torch.no_grad()
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
         model = self._torch_model()
-        device = next(model.parameters()).device
-        tensor = torch.from_numpy(batch).to(device)
+        if device is not None:
+            # rfdetr defers its first .to(device) until predict()/export(), so
+            # on a GPU box the model sits on CUDA while an ONNX Runtime wheel
+            # may only have CPUExecutionProvider. Parity passes an explicit
+            # device to keep both backends on the same hardware.
+            model.to(device)
+        model_device = next(model.parameters()).device
+        tensor = torch.from_numpy(batch).to(model_device)
         out = model(tensor)
         if isinstance(out, dict):  # rfdetr returns a dict; some forks return a dataclass
             boxes, logits = out["pred_boxes"], out["pred_logits"]

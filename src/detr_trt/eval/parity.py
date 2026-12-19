@@ -53,16 +53,24 @@ def compare_outputs(
     reference: dict[str, np.ndarray],
     candidate: dict[str, np.ndarray],
     atol: float = 1e-3,
+    rtol: float = 1e-3,
     conf_gate: float = 0.05,
 ) -> list[ParityReport]:
     """Compare a candidate backend against a reference run.
 
-    A report passes when the cosine similarity stays >= 0.999 and the max abs
-    diff is within ``atol`` — but when both runs expose a score output, *both*
-    criteria are evaluated on confident queries only (score >= ``conf_gate`` in
-    either run); ``cosine_sim`` then reports the confident-only similarity and
-    ``conf_max_abs`` the confident-only max diff, while ``max_abs_diff`` /
-    ``mean_abs_diff`` always show the raw numbers.
+    A report passes when the cosine similarity stays >= 0.999 and every judged
+    entry is within ``atol + rtol * |reference|`` — numpy ``allclose``
+    semantics. The relative term matters: fp32 cross-kernel noise scales with
+    magnitude (measured ~4e-4 relative between eager PyTorch and ONNX Runtime
+    on RF-DETR logits — a 1.8e-3 diff on a -4.4 logit with zero argmax flips),
+    so a fixed absolute tolerance would fail large logits and pass small ones
+    at identical relative divergence.
+
+    When both runs expose a score output, *both* criteria are evaluated on
+    confident queries only (score >= ``conf_gate`` in either run); ``cosine_sim``
+    then reports the confident-only similarity and ``conf_max_abs`` the
+    confident-only max diff, while ``max_abs_diff`` / ``mean_abs_diff`` always
+    show the raw numbers.
 
     Why the gate: DETR decoders contain discrete selections over near-tied
     scores. ONNX Runtime and PyTorch break such ties differently, so junk
@@ -85,6 +93,8 @@ def compare_outputs(
         cand32 = cand.astype(np.float32)
         diff = np.abs(ref32 - cand32)
         max_d = float(diff.max())
+        # Elementwise pass/fail tolerance; display metrics stay raw.
+        within = diff <= (atol + rtol * np.abs(ref32))
 
         def _cosine(a: np.ndarray, b: np.ndarray) -> float:
             af = a.astype(np.float64).ravel()
@@ -99,7 +109,7 @@ def compare_outputs(
             # Judge only the queries that can affect mAP.
             cos = _cosine(ref32[mask], cand32[mask])
             conf_max = float(diff[mask].max())
-            passed = cos >= 0.999 and conf_max <= atol
+            passed = cos >= 0.999 and bool(within[mask].all())
         elif aligned:
             # Score output exists but no confident query anywhere: only the
             # structural (global cosine) criterion can say anything meaningful.
@@ -109,7 +119,7 @@ def compare_outputs(
             # No score output to gate on (or output is not query-aligned):
             # fall back to the strict criterion.
             cos = _cosine(ref32, cand32)
-            passed = max_d <= atol and cos >= 0.999
+            passed = bool(within.all()) and cos >= 0.999
 
         reports.append(
             ParityReport(

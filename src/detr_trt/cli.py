@@ -56,8 +56,16 @@ def _parse_batches(raw: str) -> list[int]:
     return batches
 
 
-def _make_predict_fn(engine: Path | None, onnx: Path | None):
-    """Return ``predict(batch_np) -> dict[str, np.ndarray]`` for one backend."""
+def _make_predict_fn(engine: Path | None, onnx: Path | None, *, parity: bool = True):
+    """Return ``(predict(batch_np) -> dict, reference_device)`` for one backend.
+
+    ``reference_device`` is where the eager-PyTorch reference has to run to be
+    compared fairly against this backend: ONNX parity goes CPU-vs-CPU (see
+    :func:`detr_trt.eval.onnx_runner.cpu_parity_runner`), TensorRT engines
+    only exist on CUDA so the reference runs there too. Pass ``parity=False``
+    for pure-inference callers (``map``), which have no reference and prefer
+    the fastest available ONNX execution provider.
+    """
     if engine is not None and onnx is not None:
         _fail("Pass either --engine or --onnx, not both.")
     if engine is not None:
@@ -69,17 +77,17 @@ def _make_predict_fn(engine: Path | None, onnx: Path | None):
             runner = TRTRunner(engine)
         except (ModuleNotFoundError, FileNotFoundError) as exc:
             _fail(str(exc))
-        return runner.infer_numpy
+        return runner.infer_numpy, "cuda"
     if onnx is not None:
-        from detr_trt.eval.onnx_runner import OnnxRunner
+        from detr_trt.eval.onnx_runner import OnnxRunner, cpu_parity_runner
 
         if not onnx.is_file():
             _fail(f"ONNX file not found: {onnx}")
         try:
-            runner = OnnxRunner(onnx)
+            runner = cpu_parity_runner(onnx) if parity else OnnxRunner(onnx)
         except (ModuleNotFoundError, FileNotFoundError) as exc:
             _fail(str(exc))
-        return runner.infer
+        return runner.infer, "cpu"
     _fail("Provide the artifact to use: --engine <file.engine> or --onnx <file.onnx>")
 
 
@@ -198,7 +206,10 @@ def verify(
     engine: Path | None = typer.Option(None, "--engine", help="TensorRT engine to check"),
     onnx: Path | None = typer.Option(None, "--onnx", help="ONNX model to check"),
     batches: str = typer.Option("1,4", "--batches", help="Comma-separated batch sizes"),
-    atol: float = typer.Option(1e-3, "--atol", help="Max abs diff tolerance"),
+    atol: float = typer.Option(1e-3, "--atol", help="Absolute part of the tolerance"),
+    rtol: float = typer.Option(
+        1e-3, "--rtol", help="Relative part: an entry passes when diff <= atol + rtol*|reference|"
+    ),
     conf_gate: float = typer.Option(
         0.05,
         "--conf-gate",
@@ -209,7 +220,11 @@ def verify(
     ),
     seed: int = typer.Option(0, "--seed"),
 ) -> None:
-    """Check a candidate artifact against eager PyTorch (max abs diff + cosine)."""
+    """Check a candidate artifact against eager PyTorch (max abs diff + cosine).
+
+    ONNX candidates are checked CPU-vs-CPU and TensorRT candidates CUDA-vs-CUDA
+    so the device itself cannot push the diff past --atol.
+    """
     import numpy as np
 
     from detr_trt.eval.parity import compare_outputs
@@ -218,7 +233,9 @@ def verify(
         _fail("Provide --engine or --onnx to verify.")
     adapter = _load_adapter(model)
     spec = adapter.spec()
-    predict = _make_predict_fn(engine, onnx)
+    predict, ref_device = _make_predict_fn(engine, onnx)
+    backend = "TensorRT (CUDA)" if engine else "ONNX Runtime (CPU)"
+    console.print(f"[dim]parity: eager PyTorch on '{ref_device}' vs {backend}[/dim]")
 
     batch_sizes = _parse_batches(batches)
     try:
@@ -233,16 +250,19 @@ def verify(
                 pil = [Image.open(f).convert("RGB") for f in files]
                 batch = adapter.preprocess(pil)
             else:
-                batch = rng.standard_normal((n, 3, spec.input_height, spec.input_width))
-                batch = batch.astype(np.float32)
+                from detr_trt.adapters.base import synthetic_batch
 
-            reference = adapter.run_pytorch(batch)
+                batch = synthetic_batch(spec, n, rng)
+
+            reference = adapter.run_pytorch(batch, device=ref_device)
             candidate = predict(batch)
-            reports = compare_outputs(reference, candidate, atol=atol, conf_gate=conf_gate)
+            reports = compare_outputs(
+                reference, candidate, atol=atol, rtol=rtol, conf_gate=conf_gate
+            )
             console.print(f"[bold]batch = {n}[/bold]")
             _print_parity(reports)
             if not all(r.passed for r in reports):
-                _fail(f"Parity check failed at batch={n} (atol={atol})")
+                _fail(f"Parity check failed at batch={n} (atol={atol}, rtol={rtol})")
     except (ModuleNotFoundError, ImportError) as exc:
         _fail(str(exc))
     console.print("[green]all parity checks passed[/green]")
@@ -309,7 +329,7 @@ def map_cmd(
     if engine is None and onnx is None:
         _fail("Provide --engine or --onnx to evaluate.")
     adapter = _load_adapter(model)
-    predict = _make_predict_fn(engine, onnx)
+    predict, _ = _make_predict_fn(engine, onnx, parity=False)
     try:
         image_dir, annotation_file = locate_coco(coco)
     except FileNotFoundError as exc:

@@ -140,9 +140,11 @@ class DFineAdapter(BaseDetectorAdapter):
         return output_path
 
     @torch.no_grad()
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
-        device = next(self.model.parameters()).device
-        tensor = torch.from_numpy(batch).to(device)
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
+        if device is not None:
+            self.model.to(device)  # see BaseDetectorAdapter.run_pytorch: parity pins the device
+        model_device = next(self.model.parameters()).device
+        tensor = torch.from_numpy(batch).to(model_device)
         out = self.model(pixel_values=tensor)
         return {
             "logits": out.logits.detach().cpu().numpy(),

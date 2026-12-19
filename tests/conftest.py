@@ -32,7 +32,7 @@ class FakeAdapter(BaseDetectorAdapter):
     def export_onnx(self, output_dir: Path, dynamic_batch: bool = True) -> Path:
         raise NotImplementedError("fake adapter cannot export")
 
-    def run_pytorch(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+    def run_pytorch(self, batch: np.ndarray, device: str | None = None) -> dict[str, np.ndarray]:
         n = batch.shape[0]
         return {
             "dets": np.full((n, 100, 4), 0.25, dtype=np.float32),
