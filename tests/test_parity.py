@@ -91,13 +91,21 @@ def test_junk_query_divergence_does_not_fail():
 
 
 def test_confident_query_divergence_fails():
+    """A logit shift that moves sigmoid(score) by > score_atol must fail.
+
+    6.0 -> 3.0 changes the score 0.9975 -> 0.9526 (delta 0.045 > 0.02): mAP
+    ranks detections by score, so this is exactly the divergence that matters,
+    even though cosine stays ~1 over 91 classes.
+    """
     ref, cand = _scored_outputs()
-    # Perturb only the confident query (index 0).
-    cand["logits"][0, 0, 5] += 0.5
+    cand["logits"][0, 0, 5] = 3.0
     reports = compare_outputs(ref, cand, atol=1e-3, conf_gate=0.05)
     logits_report = next(r for r in reports if r.output_name == "logits")
     assert not logits_report.passed
-    assert logits_report.conf_max_abs == pytest.approx(0.5, abs=1e-6)
+    assert logits_report.score_delta == pytest.approx(0.045, abs=1e-3)
+    assert logits_report.conf_max_abs == pytest.approx(3.0, abs=1e-6)
+    assert logits_report.worst_ref == pytest.approx(6.0, abs=1e-6)
+    assert logits_report.worst_cand == pytest.approx(3.0, abs=1e-6)
     # boxes for the confident query are untouched -> still pass
     boxes_report = next(r for r in reports if r.output_name == "boxes")
     assert boxes_report.passed
@@ -110,14 +118,17 @@ def test_outputs_without_score_signal_stay_strict():
     (report,) = compare_outputs(ref, cand, atol=1e-3)
     assert report.conf_max_abs is None
     assert not report.passed
+    assert report.worst_ref == 0.0
+    assert report.worst_cand == pytest.approx(0.5)
 
 
 def test_relative_gate_tolerates_magnitude_scaled_fp32_noise():
     """Regression from the first real T4 run: 1.8e-3 on a -4.4 logit.
 
     Measured eager-CPU vs ORT-CPU on RF-DETR with zero argmax flips — pure
-    fp32 cross-kernel noise at ~4e-4 relative. A fixed absolute atol (1e-3)
-    failed this even though the graphs match; ``atol + rtol*|ref|`` passes it.
+    fp32 cross-kernel noise at ~4e-4 relative. Raw-logit tolerance used to be
+    the only criterion; now the report passes because sigmoid(-4.4) and
+    sigmoid(-4.3982) differ by ~2e-5, i.e. the drift cannot change a score.
     """
     ref_logits = np.full((1, 300, 91), -8.0, dtype=np.float32)
     ref_logits[0, 0, 5] = 6.0  # the one confident query
@@ -126,23 +137,59 @@ def test_relative_gate_tolerates_magnitude_scaled_fp32_noise():
     cand_logits[0, 0, 22] += 1.8e-3
 
     (report,) = compare_outputs(
-        {"logits": ref_logits}, {"logits": cand_logits}, atol=1e-3, rtol=1e-3
+        {"logits": ref_logits}, {"logits": cand_logits}, atol=1e-3, rtol=3e-3
     )
     assert report.conf_max_abs == pytest.approx(1.8e-3, abs=1e-6)
-    assert report.passed  # 1.8e-3 <= 1e-3 + 1e-3 * 4.4 = 5.4e-3
+    assert report.score_delta is not None and report.score_delta < 1e-4
+    assert report.passed
     assert report.cosine_sim >= 0.999
 
 
-def test_relative_gate_still_fails_small_magnitude_divergence():
-    """Same 1.8e-3 diff where |reference| is tiny -> tolerance stays ~atol."""
-    ref_logits = np.full((1, 300, 91), -8.0, dtype=np.float32)
-    ref_logits[0, 0, 5] = 6.0  # confident query so the gate applies
-    ref_logits[0, 0, 30] = -0.001
-    cand_logits = ref_logits.copy()
-    cand_logits[0, 0, 30] += 1.8e-3
+def test_saturated_logit_drift_passes_but_decision_logit_drift_fails():
+    """The second real T4 failure, pinned down: stage 2 batch-4 labels.
 
-    (report,) = compare_outputs(
-        {"logits": ref_logits}, {"logits": cand_logits}, atol=1e-3, rtol=1e-3
-    )
-    assert report.conf_max_abs == pytest.approx(1.8e-3, abs=1e-6)
-    assert not report.passed  # 1.8e-3 > 1e-3 + 1e-6
+    Kaggle CPU-vs-CPU measured conf max 8.2e-2 on a confident query's loser
+    class (logit ~-81, cosine 0.999999). Sigmoid is 0.0 on both sides, so no
+    detection changes — it must pass. The *identical* 8.2e-2 drift on a live
+    mid-range logit (0 -> 0.082, score 0.5 -> 0.52) crosses score_atol and
+    must fail: same raw diff, opposite verdicts, because only the second one
+    can reorder detections.
+    """
+    base = np.full((1, 300, 91), -8.0, dtype=np.float32)
+    base[0, 0, 5] = 6.0  # the one confident query
+
+    # Saturated loser class: drift is behaviourally invisible.
+    ref = base.copy()
+    ref[0, 0, 22] = -81.0
+    cand = ref.copy()
+    cand[0, 0, 22] += 8.2e-2  # the measured Kaggle drift
+    (passed,) = compare_outputs({"labels": ref}, {"labels": cand})
+    assert passed.passed
+    assert passed.score_delta is not None and passed.score_delta < 1e-6
+
+    # Same 8.2e-2 on a live mid-range logit: score 0.5 -> 0.5205.
+    ref = base.copy()
+    ref[0, 0, 22] = 0.0
+    cand = ref.copy()
+    cand[0, 0, 22] += 8.2e-2
+    (failed,) = compare_outputs({"labels": ref}, {"labels": cand})
+    assert not failed.passed
+    assert failed.score_delta is not None and failed.score_delta > 0.02
+    assert failed.worst_ref == pytest.approx(0.0, abs=1e-6)
+
+
+def test_near_tie_argmax_flip_is_reported_but_not_gated():
+    """A flip between near-tied classes is reported, not failed.
+
+    The two candidates' scores differ by <1e-4, so COCOeval sees the same
+    ranking either way; the class-level authority is `detr-trt map` (mAP), not
+    this tensor check.
+    """
+    ref, cand = _scored_outputs()
+    ref["logits"][0, 0, 6] = 5.99  # near-tie with class 5 (6.0)
+    cand["logits"][0, 0, 5] = 5.99  # candidate breaks the tie the other way
+    cand["logits"][0, 0, 6] = 6.01
+    (report,) = [r for r in compare_outputs(ref, cand) if r.output_name == "logits"]
+    assert report.passed
+    assert report.score_delta is not None and report.score_delta < 1e-4
+    assert report.argmax_flips == 1

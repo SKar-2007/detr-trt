@@ -28,7 +28,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # pragma: no cover
     pass
 
-__all__ = ["build_engine", "inspect_onnx_input", "pin_normalization_layers"]
+__all__ = [
+    "PIN_SCOPES",
+    "build_engine",
+    "inspect_onnx_input",
+    "pin_layers",
+    "pin_normalization_layers",
+]
 
 
 def _import_tensorrt():
@@ -83,12 +89,36 @@ def inspect_onnx_input(onnx_path: Path) -> tuple[str, int, int]:
     return str(inp.name), height, width
 
 
-def pin_normalization_layers(network, verbose: bool = True) -> int:
-    """Force every normalization (LayerNorm/RMSNorm) layer to FP32.
+#: FP32 pinning strategies (``build_engine(pin_scope=...)`` / ``--pin-scope``).
+PIN_SCOPES = ("none", "layernorm", "transformer", "all")
+
+
+def pin_layers(network, scope: str = "layernorm", verbose: bool = True) -> int:
+    """Force selected layers to FP32 (honoured under ``OBEY_PRECISION_CONSTRAINTS``).
+
+    Scopes:
+
+    ``none``
+        Pin nothing.
+    ``layernorm``
+        Normalization layers only — the classic FP16 LayerNorm-collapse fix.
+    ``transformer``
+        Everything outside the ``/backbone/`` name prefix **plus** every
+        normalization layer: the DETR decoder, deformable-attention sampling
+        (``GridSample``), two-stage ``TopK`` query selection and the box/class
+        heads run FP32 while the backbone keeps its FP16 kernels. Node names
+        come from the ONNX graph (RF-DETR exports ``/backbone/...`` vs
+        ``/transformer/...``), which is what makes this split possible.
+    ``all``
+        Every floating-point layer (an FP16 build that behaves like FP32).
 
     Returns the number of pinned layers.
     """
     trt = _import_tensorrt()
+    if scope not in PIN_SCOPES:
+        raise ValueError(f"Unknown pin scope {scope!r}; choose from {PIN_SCOPES}")
+    if scope == "none":
+        return 0
 
     # LayerType member names differ across TensorRT minor versions.
     norm_types = {
@@ -96,6 +126,13 @@ def pin_normalization_layers(network, verbose: bool = True) -> int:
         for attr in ("LAYER_NORMALIZATION", "NORMALIZATION")
         if hasattr(trt.LayerType, attr)
     }
+    # Only floating-point layers may be given a float precision: shape/int
+    # subgraphs (Shape/Gather/TopK indices) would otherwise be constrained
+    # to a dtype they cannot compute in.
+    float_types = {trt.float32, trt.float16}
+    bfloat16 = getattr(trt, "bfloat16", None)
+    if bfloat16 is not None:
+        float_types.add(bfloat16)
 
     pinned = 0
     for i in range(network.num_layers):
@@ -106,7 +143,13 @@ def pin_normalization_layers(network, verbose: bool = True) -> int:
             or "layernorm" in name_lower
             or "layer_norm" in name_lower
         )
-        if not is_norm:
+        if scope == "layernorm":
+            selected = is_norm
+        elif scope == "transformer":
+            selected = is_norm or "backbone" not in name_lower
+        else:  # "all"
+            selected = True
+        if not selected:
             continue
         if not hasattr(layer, "precision"):
             # TensorRT 11 removed ILayer.precision (strongly-typed networks:
@@ -115,19 +158,33 @@ def pin_normalization_layers(network, verbose: bool = True) -> int:
             if verbose:
                 print(
                     "[detr-trt] Warning: this TensorRT removed ILayer.precision; "
-                    "normalization layers cannot be pinned here. Declare FP32 on "
-                    'the graph instead, or install "tensorrt>=10.4,<11".'
+                    "layers cannot be pinned here. Declare FP32 on the graph "
+                    'instead, or install "tensorrt>=10.4,<11".'
                 )
             return pinned
+        out0 = layer.get_output(0)
+        if out0 is None or out0.dtype not in float_types:
+            continue  # shape-tensor / integer layer: precision pin is meaningless
         layer.precision = trt.float32
         if hasattr(layer, "set_output_type"):
             for out_idx in range(layer.num_outputs):
-                if layer.get_output(out_idx) is not None:
+                out = layer.get_output(out_idx)
+                if out is not None and out.dtype in float_types:
                     layer.set_output_type(out_idx, trt.float32)
         pinned += 1
     if verbose:
-        print(f"[detr-trt] Pinned {pinned} normalization layer(s) to FP32.")
+        print(f"[detr-trt] Pinned {pinned} layer(s) to FP32 (scope={scope}).")
+    if pinned == 0 and verbose:
+        print(
+            f"[detr-trt] Warning: pin scope {scope!r} matched no layers — "
+            "the graph's node names may have changed; precision pinning is a no-op."
+        )
     return pinned
+
+
+def pin_normalization_layers(network, verbose: bool = True) -> int:
+    """Backward-compatible alias for ``pin_layers(network, 'layernorm')``."""
+    return pin_layers(network, "layernorm", verbose)
 
 
 def build_engine(
@@ -141,6 +198,7 @@ def build_engine(
     max_batch: int = 8,
     fp16: bool = True,
     pin_layernorm_fp32: bool = True,
+    pin_scope: str | None = None,
     workspace_gb: int = 4,
 ) -> Path:
     """Compile an ONNX model into a serialized TensorRT engine.
@@ -153,6 +211,13 @@ def build_engine(
         fp16: enable FP16 for the whole network.
         pin_layernorm_fp32: with ``fp16``, pin normalization layers to FP32 and
             set ``OBEY_PRECISION_CONSTRAINTS`` so TensorRT cannot undo it.
+            Ignored when ``pin_scope`` is given.
+        pin_scope: explicit pinning strategy — one of :data:`PIN_SCOPES`
+            (``none`` / ``layernorm`` / ``transformer`` / ``all``). The
+            ``transformer`` scope pins the DETR decoder, deformable-attention
+            sampling and heads to FP32 while the backbone keeps FP16; it exists
+            because measured T4 runs showed LayerNorm pinning alone did not
+            preserve box outputs.
         workspace_gb: builder workspace size in GiB.
 
     Returns:
@@ -161,6 +226,11 @@ def build_engine(
     trt = _import_tensorrt()
     onnx_path = Path(onnx_path)
     engine_path = Path(engine_path)
+
+    if pin_scope is None:
+        pin_scope = "layernorm" if pin_layernorm_fp32 else "none"
+    if pin_scope not in PIN_SCOPES:
+        raise ValueError(f"Unknown pin scope {pin_scope!r}; choose from {PIN_SCOPES}")
 
     if input_name is None or height is None or width is None:
         inferred_name, inferred_h, inferred_w = inspect_onnx_input(onnx_path)
@@ -233,11 +303,17 @@ def build_engine(
         )
     elif fp16 and fast_fp16:
         config.set_flag(fp16_flag)
-        if pin_layernorm_fp32:
+        if pin_scope != "none":
             obey = getattr(trt.BuilderFlag, "OBEY_PRECISION_CONSTRAINTS", None)
             if obey is not None:
                 config.set_flag(obey)
-            pin_normalization_layers(network)
+            else:  # pragma: no cover - only exotic builds lack the flag
+                print(
+                    "[detr-trt] Warning: this TensorRT lacks "
+                    "OBEY_PRECISION_CONSTRAINTS; the builder may undo the "
+                    "precision pinning below."
+                )
+            pin_layers(network, pin_scope)
     elif fp16:
         print("[detr-trt] Warning: platform has no fast FP16; building FP32 engine.")
 

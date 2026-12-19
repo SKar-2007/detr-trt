@@ -59,6 +59,8 @@ detr-trt export --model rfdetr-n --out artifacts/ --dynamic-batch
 detr-trt build --onnx artifacts/inference_model.onnx \
                --out artifacts/rfdetr_n_fp16.engine \
                --fp16 --pin-layernorm --min-batch 1 --opt-batch 4 --max-batch 8
+#    (or --pin-scope transformer: DETR decoder + heads FP32, backbone FP16;
+#     other scopes: none | layernorm | all)
 
 # 3. Verify the engine against eager PyTorch (confident-query max abs diff + cosine)
 detr-trt verify --model rfdetr-n --engine artifacts/rfdetr_n_fp16.engine --batches 1,4
@@ -84,10 +86,15 @@ The T4 is the GPU used in the official RF-DETR benchmarks, and Kaggle gives you
 !python scripts/kaggle_smoke.py
 ```
 
-That script runs the whole chain: ONNX export → PyTorch/ONNX parity → naive FP16
-engine vs LayerNorm-pinned FP16 engine → parity per engine → latency table at
-batch 1/4/8 → optional COCO mAP on the pinned engine. It also prints a `trtexec`
-command so you can cross-check the Python timings.
+That script runs the whole chain: ONNX export → PyTorch/ONNX parity → four
+TensorRT engines (an **FP32 control** that proves the builder/runner on that
+GPU, a naive FP16 ablation, and two pinned FP16 candidates: LayerNorm-only vs
+transformer+heads FP32) → gated parity per engine (the FP32 control and at
+least one pinned config must match ONNX; naive FP16 divergence is reported,
+never gated) → latency table at batch 1/4/8 for every engine → optional COCO
+mAP comparing the ONNX FP32 baseline against the shipped engine on the same
+images (AP-drop gate). It also prints a `trtexec` command so you can
+cross-check the Python timings.
 
 ## Benchmark table
 
@@ -228,13 +235,19 @@ FP16 is tracked as its own issue).
   confined to queries below the 0.05 reporting threshold (a known TopK
   tie-break difference between ONNX Runtime and PyTorch) and reported as
   `conf max diff` instead of failing the run — see `eval/parity.py`.
-  An entry passes when `diff <= atol + rtol*|reference|` (default
-  `1e-3 + 1e-3*|ref|`): fp32 cross-kernel noise scales with magnitude
-  (~4e-4 relative, measured eager-vs-ORT on RF-DETR logits), so a fixed
-  absolute tolerance alone would fail large logits at identical relative
-  divergence. Both backends also run on the *same device* (ONNX parity is
-  CPU-vs-CPU) — CUDA-eager vs CPU-ORT noise measured 4.4e-3 on a T4 where
-  the same-device check measured 9.1e-5.
+  Score outputs (logits) pass **behaviourally**: max
+  `|Δsigmoid(score)| <= 0.02` plus cosine ≥ 0.999 on confident queries, so
+  raw logit drift that cannot reorder a single detection (a loser-class
+  logit at −81 wobbling by 0.08 — measured eager-vs-ORT) passes while the
+  same drift on a live logit fails; `score delta` and `class flips` are
+  printed either way. Box outputs pass when
+  `diff <= atol + rtol*|reference|` (default `1e-3 + 3e-3*|ref|`): fp32
+  cross-kernel noise scales with magnitude (~4e-4 relative, measured
+  eager-vs-ORT on RF-DETR logits), so a fixed absolute tolerance alone
+  would fail large values at identical relative divergence. Both backends
+  also run on the *same device* (ONNX parity is CPU-vs-CPU) — CUDA-eager
+  vs CPU-ORT noise measured 4.4e-3 on a T4 where the same-device check
+  measured 9.1e-5.
 * **Segmentation (RF-DETR-Seg) and edge backends (ExecuTorch/CoreML/WebGPU)** are
   deliberately out of scope for now — each is an independent PR against the adapter
   contract.

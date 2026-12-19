@@ -10,16 +10,20 @@ Internet = On. Then:
 
 What it proves, in order:
   1. RF-DETR exports a *dynamic-batch* ONNX model.
-  2. ONNX matches eager PyTorch (max abs diff + cosine) at batch 1 and 4.
-     Both sides run on CPU: comparing a CUDA-eager reference against the
-     CPU-only ONNX Runtime wheel mixes fp32 accumulation orders across
-     devices, and that gap alone measured 4.4e-3 — past our 1e-3 atol.
-  3. A naive FP16 TensorRT engine and a LayerNorm-FP32-pinned FP16 engine both build.
-  4. The pinned engine matches the ONNX reference; the naive engine is scored
-     at FP16 tolerance (1e-2) and its divergence is reported as the failure
-     pinning exists to prevent, not as an error.
-  5. Latency (p50/p95/p99/FPS) for both engines at batch 1/4/8 on the T4.
-  6. If COCO val2017 is attached, mAP is scored on the *same* .engine file.
+  2. ONNX matches eager PyTorch behaviourally at batch 1 and 4 (score delta +
+     cosine on confident queries). Both sides run on CPU: comparing a
+     CUDA-eager reference against the CPU-only ONNX Runtime wheel mixes fp32
+     accumulation orders across devices, and that gap alone measured 4.4e-3.
+  3. Four engines build: an FP32 control, a naive FP16 ablation, and two
+     pinned FP16 candidates (LayerNorm-only vs transformer+heads FP32).
+  4. The FP32 control must match ONNX — it proves the builder/runner on this
+     GPU — and at least one pinned FP16 config must preserve detections to
+     ship. The naive engine is the ablation whose divergence explains why
+     pinning exists; it never fails the run.
+  5. Latency (p50/p95/p99/FPS) for every engine at batch 1/4/8 on the T4.
+  6. If COCO val2017 is attached, mAP is scored for the ONNX baseline and the
+     shipped .engine on the *same* images, gated on an AP drop <= 1.0.
+     Without COCO, FP16 quality is explicitly marked unverified.
 """
 
 from __future__ import annotations
@@ -39,10 +43,15 @@ console = rich.console.Console()
 ARTIFACTS = Path("artifacts")
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "rfdetr-n"
 SEED = 0
-# FP16 carries ~3 significant digits, so engines are judged at 1e-2 while the
-# FP32 graph check (stage 2) keeps the strict 1e-3. A LayerNorm collapse — the
-# failure pinning prevents — produces O(1) diffs and still fails loudly here.
+# Non-score outputs (boxes) of an FP16 engine are judged at 1e-2 — FP16 has
+# ~3 significant digits, and a real precision collapse produces O(1) diffs
+# that still fails loudly. Score outputs are judged behaviourally by
+# compare_outputs (max |Δsigmoid| <= 0.02 + cosine), independent of this.
 ENGINE_ATOL = 1e-2
+# Stage-6 gate: how much COCO AP the shipped engine may lose vs the ONNX
+# FP32 baseline on the same images (COCOeval noise on a 500-image subset is
+# a few tenths of AP, so 1.0 is a real but not brittle bar).
+MAX_AP_DROP = 1.0
 
 
 def _check(
@@ -51,27 +60,10 @@ def _check(
     candidate: dict[str, np.ndarray],
     atol: float = 1e-3,
 ) -> bool:
-    reports = compare_outputs(reference, candidate, atol=atol, rtol=1e-3)
-    gated = any(r.conf_max_abs is not None for r in reports)
-    table = rich.table.Table(title=title)
-    cols = ["output", "max abs diff"]
-    if gated:
-        cols.append("conf max diff")
-    cols += ["mean abs diff", "cosine sim", "result"]
-    for col in cols:
-        table.add_column(col, justify="right")
-    for r in reports:
-        row = [r.output_name, f"{r.max_abs_diff:.3e}"]
-        if gated:
-            row.append("—" if r.conf_max_abs is None else f"{r.conf_max_abs:.3e}")
-        row += [
-            f"{r.mean_abs_diff:.3e}",
-            f"{r.cosine_sim:.6f}",
-            "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]",
-        ]
-        table.add_row(*row)
-    console.print(table)
-    return all(r.passed for r in reports)
+    from detr_trt.eval.report import print_parity
+
+    reports = compare_outputs(reference, candidate, atol=atol)
+    return print_parity(reports, title=title, console=console)
 
 
 def _random_batch(adapter, n: int, rng: np.random.Generator) -> np.ndarray:
@@ -111,10 +103,24 @@ def main() -> int:
         reference = adapter.run_pytorch(batch, device="cpu")
         ok &= _check(f"PyTorch vs ONNX (batch={n})", reference, onnx_runner.infer(batch))
 
-    # ------------------------------------------------- 3. build both FP16 engines
-    console.rule("[bold]3. TensorRT engines (naive FP16 vs LayerNorm-pinned FP16)")
+    # ------------------------------------- 3. FP32 control + FP16 candidates
+    console.rule("[bold]3. TensorRT engines (FP32 control + FP16 candidates)")
     engines = {}
-    for label, pin in (("naive_fp16", False), ("pinned_fp16", True)):
+    engine_specs = (
+        # Control: proves builder + runner numerics on this GPU, independent
+        # of any precision question. If this fails, the FP16 rows prove nothing.
+        ("fp32", {"fp16": False}),
+        # Ablation: naive FP16, reported only (never gates the run).
+        ("naive_fp16", {"fp16": True, "pin_scope": "none"}),
+        # Candidate 1: the classic LayerNorm-collapse fix.
+        ("pinned_layernorm", {"fp16": True, "pin_scope": "layernorm"}),
+        # Candidate 2: DETR decoder + deformable-attention sampling + heads in
+        # FP32, backbone stays FP16. LayerNorm pinning alone measured as not
+        # preserving box outputs on T4, and the ONNX node names
+        # (/backbone/... vs /transformer/...) make this split possible.
+        ("pinned_transformer", {"fp16": True, "pin_scope": "transformer"}),
+    )
+    for label, kwargs in engine_specs:
         engine_path = ARTIFACTS / f"{MODEL}_{label}.engine"
         build_engine(
             onnx_path=onnx_path,
@@ -125,8 +131,7 @@ def main() -> int:
             min_batch=1,
             opt_batch=4,
             max_batch=8,
-            fp16=True,
-            pin_layernorm_fp32=pin,
+            **kwargs,
         )
         engines[label] = engine_path
         console.print(f"built {engine_path}")
@@ -134,27 +139,51 @@ def main() -> int:
     # ------------------------------------------------------ 4. engine vs ONNX
     console.rule("[bold]4. Engine vs ONNX parity")
     runners = {name: TRTRunner(path) for name, path in engines.items()}
+    engine_passed: dict[str, bool] = {}
     for name, runner in runners.items():
-        # Only the pinned engine is a shipped configuration: the naive engine
-        # is the ablation whose divergence demonstrates why pinning exists, so
-        # it is reported but never fails the run.
-        required = name == "pinned_fp16"
+        # The FP32 control is judged at FP32 tolerance; FP16 candidates at
+        # FP16 tolerance (boxes) with behavioural score judging either way.
+        atol = 1e-3 if name == "fp32" else ENGINE_ATOL
+        good = True
         for n in (1, 4):
             batch = _random_batch(adapter, n, rng)
-            passed = _check(
+            good &= _check(
                 f"ONNX vs TensorRT {name} (batch={n})",
                 onnx_runner.infer(batch),
                 runner.infer_numpy(batch),
-                atol=ENGINE_ATOL,
+                atol=atol,
             )
-            if required:
-                ok &= passed
-            elif not passed:
-                console.print(
-                    "[yellow]naive FP16 diverges from the ONNX reference — the "
-                    "LayerNorm collapse that pinning exists to prevent "
-                    "(informational; only the pinned engine must pass).[/yellow]"
-                )
+        engine_passed[name] = good
+
+    ok &= engine_passed["fp32"]
+    if not engine_passed["fp32"]:
+        console.print(
+            "[red]FP32 control diverged from ONNX — that is a builder/runner "
+            "bug on this GPU, not a precision issue; the FP16 rows below are "
+            "not interpretable.[/red]"
+        )
+
+    fp16_candidates = [n for n in ("pinned_layernorm", "pinned_transformer")]
+    shipping = [n for n in fp16_candidates if engine_passed.get(n)]
+    if shipping:
+        shipped = shipping[0]  # prefer the cheaper pin (fewer FP32 layers)
+        console.print(
+            f"[green]ship-ready FP16 config: {shipped}[/green] "
+            f"(candidates passed: {', '.join(shipping)})"
+        )
+    else:
+        shipped = "pinned_transformer"  # still measured in stages 5/6
+        ok = False
+        console.print(
+            "[red]No pinned FP16 config preserved detections on this GPU — "
+            "see the tables above; COCO mAP in stage 6 quantifies the damage.[/red]"
+        )
+    if not engine_passed.get("naive_fp16", True):
+        console.print(
+            "[yellow]naive FP16 diverges from the ONNX reference — the "
+            "precision collapse pinning exists to prevent "
+            "(informational ablation; never gates the run).[/yellow]"
+        )
 
     # ------------------------------------------------------------- 5. benchmark
     console.rule("[bold]5. Latency benchmark on this GPU")
@@ -179,11 +208,11 @@ def main() -> int:
     if trtexec:
         console.print(
             f"[dim]trtexec found at {trtexec} — cross-check with:[/dim]\n"
-            f"  {trtexec} --loadEngine={engines['pinned_fp16']} --dumpProfile"
+            f"  {trtexec} --loadEngine={engines[shipped]} --dumpProfile"
         )
 
-    # ------------------------------------------- 6. optional single-artifact mAP
-    console.rule("[bold]6. COCO mAP on the compiled engine (if dataset attached)")
+    # -------------------------------- 6. optional single-artifact mAP gate
+    console.rule("[bold]6. COCO mAP: ONNX baseline vs shipped engine (if dataset attached)")
     from detr_trt.eval.coco_map import evaluate_dataset, locate_coco
 
     for root in (
@@ -195,23 +224,51 @@ def main() -> int:
             image_dir, ann_file = locate_coco(root)
         except FileNotFoundError:
             continue
-        result = evaluate_dataset(
-            adapter,
-            runners["pinned_fp16"].infer_numpy,
-            image_dir=image_dir,
-            annotation_file=ann_file,
-            batch_size=4,
-            max_images=500,
+
+        aps: dict[str, float] = {}
+
+        def _score(title: str, predict_fn, key: str, progress=None):
+            result = evaluate_dataset(
+                adapter,
+                predict_fn,
+                image_dir=image_dir,
+                annotation_file=ann_file,
+                batch_size=4,
+                max_images=500,
+                progress=progress,
+            )
+            aps[key] = result.AP
+            console.print(
+                f"[bold]{title}[/bold]: AP={result.AP:.4f} AP50={result.AP50:.4f} "
+                f"({result.num_images} imgs, {result.seconds:.1f}s)"
+            )
+            return result
+
+        # The baseline is the artifact-independent yardstick: same images, same
+        # evaluator, ONNX FP32 instead of the compiled engine.
+        _score(
+            "ONNX FP32 baseline",
+            onnx_runner.infer,
+            key="baseline",
             progress=lambda done, total: console.print(f"  [{done}/{total}]", highlight=False),
         )
+        for name in shipping or [shipped]:
+            _score(f"{engines[name].name}", runners[name].infer_numpy, key=name)
+        drop = aps["baseline"] - aps[shipped]
+        gate_ok = drop <= MAX_AP_DROP
+        ok &= gate_ok
         console.print(
-            f"[bold]{root}[/bold] on {engines['pinned_fp16'].name}: "
-            f"AP={result.AP:.4f} AP50={result.AP50:.4f} "
-            f"({result.num_images} imgs, {result.seconds:.1f}s)"
+            f"AP drop of {shipped} vs ONNX baseline: {drop:+.4f} "
+            f"(gate: <= {MAX_AP_DROP}) -> {'[green]PASS[/green]' if gate_ok else '[red]FAIL[/red]'}"
         )
         break
     else:
-        console.print("[yellow]COCO val2017 not attached — skipping mAP.[/yellow]")
+        console.print(
+            "[yellow]COCO val2017 not attached — mAP gate skipped. FP16 quality "
+            "is UNVERIFIED by this run: the stage-4 tables show tensor-level "
+            "agreement only, which is not an mAP guarantee. Attach COCO "
+            "(e.g. the 'coco-2017-dataset' dataset) to gate on real AP.[/yellow]"
+        )
 
     console.rule("[bold]Summary")
     console.print(

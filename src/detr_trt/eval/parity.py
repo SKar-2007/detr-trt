@@ -18,6 +18,17 @@ class ParityReport:
     #: None when no confidence mask applies (no score output, empty mask, or
     #: an output that is not query-aligned).
     conf_max_abs: float | None = None
+    #: Max ``|sigmoid(ref) - sigmoid(cand)|`` over confident queries — the
+    #: score output's *behavioral* deviation. None for non-score outputs.
+    score_delta: float | None = None
+    #: Confident queries whose argmax class changed. Reported, not gated:
+    #: flips only happen between near-tied classes at this point, and COCO
+    #: mAP (``detr-trt map``) is the authoritative class-level gate.
+    argmax_flips: int | None = None
+    #: Raw reference/candidate values of the worst judged entry — set only
+    #: when the report failed, so a red row explains itself.
+    worst_ref: float | None = None
+    worst_cand: float | None = None
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -27,12 +38,14 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
 
 def _confidence_mask(
     reference: dict[str, np.ndarray], candidate: dict[str, np.ndarray], gate: float
-) -> np.ndarray | None:
-    """Per-query mask ``(N, True)`` selecting queries confident in *either* backend.
+) -> tuple[np.ndarray | None, str | None]:
+    """Per-query mask ``(N, Q)`` selecting queries confident in *either* backend.
 
     Confidence is ``sigmoid(logits).max(class) >= gate`` over any 3-D output
-    whose name looks like classification scores. Returns None when no such
-    output exists, so callers keep the strict behaviour.
+    whose name looks like classification scores. Returns ``(None, None)`` when
+    no such output exists, so callers keep the strict behaviour; otherwise the
+    mask together with the name of the output that provided it (that output is
+    judged behaviourally, see :func:`compare_outputs`).
     """
     for name, ref in reference.items():
         if not any(hint in name.lower() for hint in _SCORE_HINTS):
@@ -45,32 +58,49 @@ def _confidence_mask(
             continue
         ref_conf = _sigmoid(ref).max(axis=-1) >= gate
         cand_conf = _sigmoid(cand).max(axis=-1) >= gate
-        return ref_conf | cand_conf
-    return None
+        return ref_conf | cand_conf, name
+    return None, None
 
 
 def compare_outputs(
     reference: dict[str, np.ndarray],
     candidate: dict[str, np.ndarray],
     atol: float = 1e-3,
-    rtol: float = 1e-3,
+    rtol: float = 3e-3,
     conf_gate: float = 0.05,
+    score_atol: float = 0.02,
 ) -> list[ParityReport]:
     """Compare a candidate backend against a reference run.
 
-    A report passes when the cosine similarity stays >= 0.999 and every judged
-    entry is within ``atol + rtol * |reference|`` — numpy ``allclose``
-    semantics. The relative term matters: fp32 cross-kernel noise scales with
-    magnitude (measured ~4e-4 relative between eager PyTorch and ONNX Runtime
-    on RF-DETR logits — a 1.8e-3 diff on a -4.4 logit with zero argmax flips),
-    so a fixed absolute tolerance would fail large logits and pass small ones
-    at identical relative divergence.
+    Two judging modes, chosen by whether the output *carries the confidence
+    mask* (its name looks like classification scores):
 
-    When both runs expose a score output, *both* criteria are evaluated on
-    confident queries only (score >= ``conf_gate`` in either run); ``cosine_sim``
-    then reports the confident-only similarity and ``conf_max_abs`` the
-    confident-only max diff, while ``max_abs_diff`` / ``mean_abs_diff`` always
-    show the raw numbers.
+    * **Score output** — judged behaviourally, because that is all mAP can
+      see: COCOeval ranks detections by score and matches them by argmax
+      class, never by raw logit magnitude. The report passes when the raw
+      cosine stays >= 0.999 (structure intact) and every confident query's
+      ``|sigmoid(ref) - sigmoid(cand)| <= score_atol`` (default 0.02 — only
+      pairs of detections whose scores differ by less than that can swap
+      rank). Raw logit drift is therefore tolerated when it cannot change a
+      single decision: a loser-class logit at -81 wobbling by 0.08 (relative
+      ~1e-3, cosine 0.999999 — measured eager-CPU vs ORT-CPU on a T4) keeps
+      sigmoid at 0.0 on both sides, while the same 0.08 on a logit of 1.0
+      moves the score by 0.07 and fails. A fixed absolute atol on logits got
+      this exactly backwards: it failed saturated entries and passed
+      decision-critical ones.
+
+    * **Every other output** (boxes) — judged with numpy ``allclose``
+      semantics: ``|diff| <= atol + rtol * |ref|`` (rtol defaults to 3e-3;
+      fp32 cross-machine noise on bounded box coords measured up to 1.7e-3)
+      plus cosine >= 0.999, restricted to confident queries when a mask
+      applies.
+
+    When both runs expose a score output, the *other* criteria are evaluated
+    on confident queries only (score >= ``conf_gate`` in either run);
+    ``cosine_sim`` then reports the confident-only similarity and
+    ``conf_max_abs`` the confident-only raw max diff, while ``max_abs_diff`` /
+    ``mean_abs_diff`` always show the raw numbers. ``score_delta`` and
+    ``argmax_flips`` are populated on the score row only.
 
     Why the gate: DETR decoders contain discrete selections over near-tied
     scores. ONNX Runtime and PyTorch break such ties differently, so junk
@@ -84,7 +114,7 @@ def compare_outputs(
     queries, a candidate inventing confident detections the reference lacks,
     or a collapse of the confident-query structure still fails hard.
     """
-    mask = _confidence_mask(reference, candidate, conf_gate)
+    mask, score_name = _confidence_mask(reference, candidate, conf_gate)
 
     reports: list[ParityReport] = []
     for name, ref in reference.items():
@@ -104,22 +134,52 @@ def compare_outputs(
 
         aligned = mask is not None and diff.ndim >= 2 and diff.shape[:2] == mask.shape
         conf_max: float | None = None
+        score_delta: float | None = None
+        flips: int | None = None
+        worst_ref: float | None = None
+        worst_cand: float | None = None
 
         if aligned and mask.any():
             # Judge only the queries that can affect mAP.
             cos = _cosine(ref32[mask], cand32[mask])
             conf_max = float(diff[mask].max())
-            passed = cos >= 0.999 and bool(within[mask].all())
+            if name == score_name:
+                # Behavioural judging (see docstring): scores + structure.
+                ref_s = _sigmoid(ref32)[mask]
+                cand_s = _sigmoid(cand32)[mask]
+                deltas = np.abs(ref_s - cand_s)
+                score_delta = float(deltas.max())
+                flips = int((ref32[mask].argmax(-1) != cand32[mask].argmax(-1)).sum())
+                passed = cos >= 0.999 and score_delta <= score_atol
+                if not passed:
+                    k = int(np.argmax(deltas))
+                    worst_ref = float(ref32[mask].ravel()[k])
+                    worst_cand = float(cand32[mask].ravel()[k])
+            else:
+                passed = cos >= 0.999 and bool(within[mask].all())
+                if not passed:
+                    mk = diff[mask]
+                    k = int(np.argmax(mk))
+                    worst_ref = float(ref32[mask].ravel()[k])
+                    worst_cand = float(cand32[mask].ravel()[k])
         elif aligned:
             # Score output exists but no confident query anywhere: only the
             # structural (global cosine) criterion can say anything meaningful.
             cos = _cosine(ref32, cand32)
             passed = cos >= 0.999
+            if not passed:
+                k = int(np.argmax(diff))
+                worst_ref = float(ref32.ravel()[k])
+                worst_cand = float(cand32.ravel()[k])
         else:
             # No score output to gate on (or output is not query-aligned):
             # fall back to the strict criterion.
             cos = _cosine(ref32, cand32)
             passed = bool(within.all()) and cos >= 0.999
+            if not passed:
+                k = int(np.argmax(diff))
+                worst_ref = float(ref32.ravel()[k])
+                worst_cand = float(cand32.ravel()[k])
 
         reports.append(
             ParityReport(
@@ -129,6 +189,10 @@ def compare_outputs(
                 cosine_sim=cos,
                 passed=passed,
                 conf_max_abs=conf_max,
+                score_delta=score_delta,
+                argmax_flips=flips,
+                worst_ref=worst_ref,
+                worst_cand=worst_cand,
             )
         )
     return reports

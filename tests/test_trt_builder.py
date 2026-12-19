@@ -153,6 +153,8 @@ def _fake_trt(builder_cls, *, strongly_typed_only: bool = False) -> type:
         Builder = builder_cls
         NetworkDefinitionCreationFlag = type("NetworkDefinitionCreationFlag", (), creation_members)
         BuilderFlag = type("BuilderFlag", (), flag_members)
+        float32 = "float32"
+        float16 = "float16"
 
         class MemoryPoolType:
             WORKSPACE = 0
@@ -240,6 +242,120 @@ def test_build_engine_trt11_strongly_typed_builds_fp32_with_warning(
     assert _FakeBuilderBase.last_config.flags == []  # no precision flags set
     # The network was created strongly typed, not with the removed EXPLICIT_BATCH.
     assert _FakeBuilderBase.last_network_flags == (1 << _STRONGLY_TYPED_FLAG_BIT)
+
+
+# -------------------------------------------------------------- pin_layers scopes
+class _FakeTensor:
+    def __init__(self, dtype: str):
+        self.dtype = dtype
+
+
+class _FakeLayer:
+    """Just enough ILayer for pin_layers: name, type, outputs, precision."""
+
+    def __init__(self, name: str, type_: str = "OTHER", out_dtype: str = "float32"):
+        self.name = name
+        self.type = type_
+        self.precision = None
+        self._outputs = [_FakeTensor(out_dtype)]
+        self.out_types: list[str | None] = [None]
+
+    @property
+    def num_outputs(self) -> int:
+        return len(self._outputs)
+
+    def get_output(self, idx: int):
+        return self._outputs[idx] if idx < len(self._outputs) else None
+
+    def set_output_type(self, idx: int, dtype: str) -> None:
+        self.out_types[idx] = dtype
+
+
+class _FakeNetWithLayers:
+    def __init__(self, layers: list[_FakeLayer]):
+        self._layers = layers
+
+    @property
+    def num_layers(self) -> int:
+        return len(self._layers)
+
+    def get_layer(self, i: int) -> _FakeLayer:
+        return self._layers[i]
+
+
+def _fake_trt_for_pin() -> type:
+    class _Trt:
+        float32 = "float32"
+        float16 = "float16"
+
+        class LayerType:
+            LAYER_NORMALIZATION = 3
+
+    return _Trt
+
+
+def _pin_network() -> _FakeNetWithLayers:
+    """A miniature RF-DETR-like graph: backbone block + transformer block."""
+    return _FakeNetWithLayers(
+        [
+            _FakeLayer(
+                "/backbone/backbone.0/encoder/layer.0/norm1/LayerNormalization",
+                "LAYER_NORMALIZATION",
+            ),
+            _FakeLayer("/backbone/backbone.0/encoder/layer.0/attention/Softmax"),
+            _FakeLayer("/transformer/decoder/layers.0/cross_attn/GridSample"),
+            _FakeLayer("/transformer/TopK", out_dtype="int32"),
+            _FakeLayer("/bbox_embed/layers.0/MatMul"),
+        ]
+    )
+
+
+def test_pin_layers_layernorm_scope_only_touches_normalizations(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    import detr_trt.trt.builder as builder_mod
+
+    monkeypatch.setattr(builder_mod, "_import_tensorrt", _fake_trt_for_pin)
+    net = _pin_network()
+    assert builder_mod.pin_layers(net, "layernorm") == 1
+    assert net.get_layer(0).precision == "float32"
+    assert net.get_layer(2).precision is None  # transformer untouched
+    assert "scope=layernorm" in capsys.readouterr().out
+
+
+def test_pin_layers_transformer_scope_pins_non_backbone_plus_norms(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The T4-motivated scope: decoder/heads FP32, backbone stays FP16.
+
+    LayerNorm-only pinning measured as insufficient to preserve box outputs,
+    so the scope must select everything outside ``/backbone/`` (GridSample,
+    TopK, heads) *plus* backbone normalizations, while leaving backbone
+    compute in FP16 and skipping integer-output layers.
+    """
+    import detr_trt.trt.builder as builder_mod
+
+    monkeypatch.setattr(builder_mod, "_import_tensorrt", _fake_trt_for_pin)
+    net = _pin_network()
+    # Backbone LN + GridSample + bbox_embed MatMul; backbone Softmax stays
+    # FP16 and the int32-output TopK is skipped entirely.
+    assert builder_mod.pin_layers(net, "transformer", verbose=False) == 3
+    pinned = [layer.name for layer in net._layers if layer.precision == "float32"]
+    assert "/transformer/decoder" in pinned[0] or any("GridSample" in n for n in pinned)
+    assert any("bbox_embed" in n for n in pinned)
+    assert any("norm1" in n for n in pinned)  # backbone LN is pinned too
+    assert not any("Softmax" in n for n in pinned)  # backbone compute stays FP16
+    # int32-output layer (TopK indices) must not be constrained to FP32.
+    assert not any("TopK" in n for n in pinned)
+
+
+def test_pin_layers_rejects_unknown_scope(monkeypatch: pytest.MonkeyPatch):
+    import detr_trt.trt.builder as builder_mod
+
+    monkeypatch.setattr(builder_mod, "_import_tensorrt", _fake_trt_for_pin)
+    with pytest.raises(ValueError, match="pin scope"):
+        builder_mod.pin_layers(_pin_network(), "decoder")
+    assert builder_mod.pin_layers(_pin_network(), "none") == 0
 
 
 @pytest.mark.skipif(

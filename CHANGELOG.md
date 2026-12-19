@@ -62,13 +62,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `kaggle_smoke` stage 2 runs CPU-vs-CPU.
 * **Parity tolerance is now relative as well as absolute.**
   `compare_outputs` judges each entry with `atol + rtol*|reference|`
-  (numpy `allclose` semantics, `--rtol` default 1e-3): fp32 cross-kernel
+  (numpy `allclose` semantics, `--rtol` default 3e-3): fp32 cross-kernel
   noise scales with magnitude (~4e-4 relative, measured eager-vs-ORT on
   RF-DETR logits — a 1.8e-3 diff on a -4.4 logit with zero argmax flips),
   so a fixed absolute atol alone failed large logits at identical relative
   divergence while under-testing small ones. Synthetic parity inputs are
   also generated in the model's own normalized input range
   (`synthetic_batch`) instead of raw Gaussian noise.
+* **Score outputs are judged behaviourally, not by raw-logit atol.**
+  A fixed absolute tolerance on logits got the mAP question exactly
+  backwards: the second Kaggle T4 run failed stage 2 batch 4 because a
+  *saturated* loser-class logit (~−81) drifted 8.2e-2 (relative ~1e-3,
+  cosine 0.999999) — sigmoid is 0.0 on both sides, so no detection
+  changes. Score outputs now pass when max `|Δsigmoid(score)| <= 0.02`
+  (only pairs of detections whose scores differ by less can swap rank in
+  COCOeval) plus cosine ≥ 0.999 on confident queries; the same 8.2e-2 on
+  a live mid-range logit still fails. `ParityReport` gained `score_delta`,
+  `argmax_flips` (reported, not gated — mAP is the class-level authority)
+  and `worst_ref`/`worst_cand` so a red row explains itself.
 
 ### Added
 
@@ -95,11 +106,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **Docker**: multi-stage CPU demo image with healthcheck
   (`docker/Dockerfile`).
 * **Kaggle smoke script** (`scripts/kaggle_smoke.py`): export → parity →
-  naive vs. LayerNorm-pinned FP16 engines → per-engine parity → batch 1/4/8
-  latency → optional COCO mAP on a free T4.
+  four engines (FP32 control, naive FP16 ablation, LayerNorm-pinned and
+  transformer-pinned FP16 candidates) → gated per-engine parity → batch
+  1/4/8 latency for every engine → COCO mAP comparing the ONNX FP32
+  baseline with the shipped engine (AP-drop gate) on a free T4.
+* **Precision pinning scopes** (`detr-trt build --pin-scope`): `none`,
+  `layernorm` (classic FP16 LayerNorm collapse fix), `transformer`
+  (everything outside `/backbone/` plus all normalizations — the DETR
+  decoder, deformable-attention `GridSample`, two-stage `TopK` and the
+  box/class heads run FP32 while the backbone keeps FP16), and `all`.
+  Motivated by the second T4 run, where LayerNorm-only pinning measured
+  as not preserving box outputs (pinned cosine 0.87–0.98 vs naive
+  0.91–0.99 — i.e. barely different).
+* **FP32 control engine in the smoke gate.** Stage 4 now must pass an
+  FP32 engine at FP32 tolerance — proving builder + runner numerics on
+  that GPU independently of any precision question — *and* at least one
+  pinned FP16 config, before the run can be green. Naive FP16 divergence
+  stays informational (the ablation pinning exists to explain).
+* **Shared parity renderer** (`eval/report.py`): `detr-trt verify` and
+  `kaggle_smoke.py` print the same table, now including `score delta`,
+  `class flips`, and the worst judged entry for failures.
 * **CI**: CPU-only GitHub Actions job (ruff + pytest) that passes without
   torch, TensorRT, or a GPU.
-* Tests: 56 unit tests covering parity, adapters, decoding, COCO evaluation,
+* Tests: 77 unit tests covering parity, adapters, decoding, COCO evaluation,
   CLI error paths, ONNX runtime, and the demo server.
 
 ## [0.1.0] — 2026-12-19
