@@ -9,6 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* **COCO mAP was scored against images the run never executed (10x
+  undercount; vacuous stage-6 gate).** `run_coco_eval` let `COCOeval` default
+  to *every* image in the annotation file, so a `max_images=500` run charged
+  the 4500 never-run images zero recall. RF-DETR-n measured **AP=0.0497**
+  instead of its published 48.4 AP — 50.5 measured on the same subset after
+  the fix (AR100=0.059 ≈ recall-on-run-images x 500/5000 coverage), and the
+  stage-6 gate passed vacuously because the ONNX
+  baseline and the engine were undercounted *identically* (`+0.0001 -> PASS`).
+  Measured directly: identical perfect predictions score AP=0.0223 against
+  the full file vs 0.2308 restricted to the images run — exactly the coverage
+  factor. `run_coco_eval` now takes `img_ids` (defaulting to the ids present
+  in `predictions`) and `evaluate_dataset` passes exactly the images it ran.
+  Regression tests: `test_run_coco_eval_scores_only_the_images_it_was_given`,
+  `test_evaluate_dataset_max_images_subset_scores_only_what_ran`.
+* **Stage-6 gate could pass with a near-dead pipeline.** `MIN_BASELINE_AP`
+  (20.0) now floors the *baseline*: every model this script runs is
+  COCO-trained (RF-DETR-n publishes 48.4 AP on val2017), so a baseline near zero means
+  the dataset or pipeline is broken and the drop gate compares two equally
+  broken artifacts. The stage also prints the resolved `image_dir` /
+  `annotation_file` and the `rfdetr` version — version skew and wrong-root
+  fallbacks were previously invisible in the log.
+* **Image/annotation frame mismatch now fails loudly.** `evaluate_dataset`
+  checks each file's actual size against its annotation record and raises
+  with the offending path: a resized mirror or train-images-with-val-annotations
+  pairing used to silently score ~0 AP that read like a precision bug.
+  (`check_image_frames`, tested by
+  `test_evaluate_dataset_rejects_frame_mismatch`.)
+* **Stage-4 FP16 gate judged near-threshold non-detections.** Synthetic inputs
+  park dozens of queries in [0.05, 0.3); FP16 tie-breaking moved one from
+  p=0.067 to p=0.013 (delta 0.054 > `score_atol` 0.02) and swapped its box
+  wholesale, failing all four FP16 tables on a T4 while every detection a
+  deployment would report matched. FP16 engines are now judged at
+  `conf_gate=0.3` (the FP32 control keeps the strict 0.05 — it has no
+  precision excuse), and a stage-4 FP16 failure no longer fails the run when
+  COCO is attached: stage 6's mAP gate is the authoritative quality check and
+  can verify what tensor parity on noise cannot. Without COCO an FP16 tensor
+  failure still ends the run red, because then nothing verified FP16 at all.
+  Regression test: `test_zone_query_divergence_is_gate_dependent`.
+* **`rfdetr` extra bounded to the tested range** (`>=1.13,<1.15`). Kaggle's
+  unpinned `pip install` resolved 1.14.x while `uv.lock` had 1.13.2 — a
+  version skew that changes nothing visible in the parity tables but sits
+  under every benchmark number this repo publishes. The smoke now prints the
+  `rfdetr` version it ran with.
+
 * **Label-space double mapping (silent mAP corruption).** RF-DETR's COCO head
   has 91 logit slots whose argmax is already the sparse COCO category id
   (verified against `rfdetr`'s own predict: slot 17 = cat, slot 75 = remote),

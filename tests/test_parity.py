@@ -111,6 +111,35 @@ def test_confident_query_divergence_fails():
     assert boxes_report.passed
 
 
+def test_zone_query_divergence_is_gate_dependent():
+    """FP16 tie-breaking on a near-threshold non-detection.
+
+    The measured T4 signature: a query at p=0.067 moving to p=0.013 (logits
+    -2.64 -> -4.32, delta 0.054 > score_atol 0.02) while a real detection is
+    untouched. Both sides of that query sit below any reporting threshold, so
+    mAP cannot see it — the strict gate (0.05) counts it as confident and
+    fails, the detection-level gate the smoke uses for FP16 engines (0.3)
+    does not, and boxes follow the same mask.
+    """
+    ref, cand = _scored_outputs()
+    ref["logits"][0, 5, 7] = -2.64
+    cand["logits"][0, 5, 7] = -4.32
+    cand["boxes"][0, 5] += 1.0  # wholesale box swap on that query
+
+    strict = {r.output_name: r for r in compare_outputs(ref, cand, atol=1e-3, conf_gate=0.05)}
+    assert not strict["logits"].passed
+    assert strict["logits"].score_delta == pytest.approx(0.054, abs=1e-3)
+    assert not strict["boxes"].passed
+
+    detection_level = {
+        r.output_name: r for r in compare_outputs(ref, cand, atol=1e-3, conf_gate=0.3)
+    }
+    assert detection_level["logits"].passed
+    assert detection_level["boxes"].passed
+    # The real detection is judged at both gates and identical there.
+    assert detection_level["logits"].conf_max_abs == pytest.approx(0.0, abs=1e-6)
+
+
 def test_outputs_without_score_signal_stay_strict():
     # No score-named output -> no gating, strict atol applies everywhere.
     ref = {"boxes": np.zeros((1, 50, 4), dtype=np.float32)}

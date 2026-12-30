@@ -15,6 +15,7 @@ from PIL import Image
 
 from detr_trt.adapters.base import BaseDetectorAdapter, ModelSpec
 from detr_trt.eval.coco_map import (
+    check_image_frames,
     detections_to_coco_results,
     evaluate_dataset,
     locate_coco,
@@ -180,6 +181,72 @@ def test_evaluate_dataset_end_to_end(tiny_coco, batch_size: int):
     assert result.AP50 == pytest.approx(1.0, abs=1e-6)
     assert result.extra["predictions"] == 4
     assert result.seconds > 0
+
+
+def test_evaluate_dataset_rejects_frame_mismatch(tiny_coco):
+    """Image files that disagree with their annotation record must fail, not score.
+
+    A resized mirror, or train images paired with val annotations, turns every
+    box into a miss: the evaluator would return a plausible-looking near-zero
+    AP that reads like a model or precision bug. It has to say what is wrong.
+    """
+    image_dir, ann = tiny_coco
+    Image.new("RGB", (50, 50), (10, 20, 30)).save(image_dir / "000000000000.jpg")
+    with pytest.raises(ValueError, match="frame mismatch"):
+        evaluate_dataset(
+            FixedBoxAdapter(),
+            _predict,
+            image_dir=image_dir,
+            annotation_file=ann,
+            batch_size=4,
+        )
+
+
+def test_check_image_frames_skips_records_without_dimensions():
+    """Annotations without declared width/height have nothing to compare."""
+    check_image_frames(
+        [{"file_name": "x.jpg"}],
+        [(1, 1)],
+        Path("/images"),
+        Path("/ann/instances_val2017.json"),
+    )
+
+
+def test_run_coco_eval_scores_only_the_images_it_was_given(tiny_coco):
+    """Unrun images must not count as zero-recall misses.
+
+    ``COCOeval`` defaults to every image in the annotation file, so scoring a
+    ``max_images`` subset against the whole file divides AP/AR by the coverage
+    factor — measured at exactly 10x on COCO val2017 (0.0223 vs 0.2308 for
+    identical perfect predictions).
+    """
+    _, ann = tiny_coco
+    preds = [{"image_id": 0, "category_id": 1, "bbox": [10.0, 10.0, 40.0, 40.0], "score": 0.95}]
+    subset = run_coco_eval(ann, preds, img_ids=[0])
+    assert subset["AP"] == pytest.approx(1.0, abs=1e-6)
+    assert subset["AR100"] == pytest.approx(1.0, abs=1e-6)
+
+    # Same predictions, old behaviour: the three images that never ran are
+    # scored as misses, so recall tops out at 1/4 and AP collapses below it.
+    whole = run_coco_eval(ann, preds, img_ids=[0, 1, 2, 3])
+    assert whole["AR100"] == pytest.approx(0.25, abs=1e-6)
+    assert whole["AP"] < subset["AP"]
+
+
+def test_evaluate_dataset_max_images_subset_scores_only_what_ran(tiny_coco):
+    """``max_images=1`` must still report a real AP for the image it ran."""
+    image_dir, ann = tiny_coco
+    result = evaluate_dataset(
+        FixedBoxAdapter(),
+        _predict,
+        image_dir=image_dir,
+        annotation_file=ann,
+        batch_size=1,
+        max_images=1,
+    )
+    assert result.num_images == 1
+    assert result.AP == pytest.approx(1.0, abs=1e-6)
+    assert result.AR100 == pytest.approx(1.0, abs=1e-6)
 
 
 class SparseLabelAdapter(BaseDetectorAdapter):

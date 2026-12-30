@@ -93,7 +93,10 @@ transformer+heads FP32) → gated parity per engine (the FP32 control and at
 least one pinned config must match ONNX; naive FP16 divergence is reported,
 never gated) → latency table at batch 1/4/8 for every engine → optional COCO
 mAP comparing the ONNX FP32 baseline against the shipped engine on the same
-images (AP-drop gate). It also prints a `trtexec` command so you can
+images (the baseline must clear 20 AP — a near-zero baseline means the dataset
+or pipeline is broken, not that the model is weak — and the engine may drop at
+most 1.0 AP against it; images and annotations are cross-checked before
+anything is scored). It also prints a `trtexec` command so you can
 cross-check the Python timings.
 
 ## Benchmark table

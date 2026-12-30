@@ -25,6 +25,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "CocoEvalResult",
+    "check_image_frames",
     "detections_to_coco_results",
     "evaluate_dataset",
     "locate_coco",
@@ -146,8 +147,21 @@ def run_coco_eval(
     annotation_file: Path,
     predictions: list[dict[str, Any]],
     max_dets: int = 300,
+    img_ids: list[int] | None = None,
 ) -> dict[str, float]:
-    """Score COCO-format predictions with ``pycocotools.cocoeval``."""
+    """Score COCO-format predictions with ``pycocotools.cocoeval``.
+
+    Args:
+        annotation_file: ground-truth COCO instances JSON.
+        predictions: COCO-format result dicts.
+        max_dets: third ``params.maxDets`` entry (DETR convention: 300).
+        img_ids: images the caller actually ran. ``COCOeval`` defaults to *every*
+            image in the annotation file, so scoring a ``max_images=500`` subset
+            without this would charge the 4500 never-run images zero recall and
+            divide AP/AR by ~10 — measured at exactly 10x on COCO val2017
+            (0.0223 vs 0.2308 for identical perfect predictions). Defaults to
+            the image ids present in ``predictions``.
+    """
     try:
         from pycocotools.coco import COCO
         from pycocotools.cocoeval import COCOeval
@@ -163,6 +177,11 @@ def run_coco_eval(
     coco_dt = coco_gt.loadRes(predictions)
     ev = COCOeval(coco_gt, coco_dt, iouType="bbox")
     ev.params.maxDets = [1, 10, int(max_dets)]
+    # Score only what ran (see docstring): without this a subset run is
+    # penalised for every image in the annotation file it never predicted on.
+    if img_ids is None:
+        img_ids = [int(p["image_id"]) for p in predictions]
+    ev.params.imgIds = sorted({int(i) for i in img_ids})
     ev.evaluate()
     ev.accumulate()
     ev.summarize()
@@ -177,6 +196,37 @@ def run_coco_eval(
         valid = precision[precision > -1]
         stats[0] = float(valid.mean()) if valid.size else -1.0
     return dict(zip(keys, stats, strict=True))
+
+
+def check_image_frames(
+    images: list[dict[str, Any]],
+    sizes: list[tuple[int, int]],
+    image_dir: Path,
+    annotation_file: Path,
+) -> None:
+    """Fail loudly when image files disagree with their annotation records.
+
+    Predictions are scored in the *image's* coordinate frame while ground truth
+    lives in the *annotation's* frame. If the two come from different sources —
+    a resized mirror, or train2017 images paired with instances_val2017.json —
+    every box misses, mAP collapses to ~0, and the number reads like a model or
+    precision bug instead of the dataset problem it is. Checked here because a
+    near-zero AP that is allowed to score is indistinguishable from a real one.
+    """
+    for im, size in zip(images, sizes, strict=True):
+        want = im.get("width"), im.get("height")
+        if None in want:
+            continue  # annotation records without declared dimensions: nothing to compare
+        if (int(want[0]), int(want[1])) != size:
+            raise ValueError(
+                f"COCO image/annotation frame mismatch: {annotation_file.name} records "
+                f"{im['file_name']} as {want[0]}x{want[1]}, but the file in {image_dir} "
+                f"is {size[0]}x{size[1]}. The images and the annotation file come from "
+                "different sources (a resized mirror, or a different split/year), so "
+                "every box would be scored against the wrong frame and mAP would "
+                "collapse to ~0. Attach COCO val2017 images and "
+                "instances_val2017.json from the same dataset."
+            )
 
 
 def _as_numpy(outputs: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -244,6 +294,7 @@ def evaluate_dataset(
         chunk = images[start : start + batch_size]
         pil_images = [Image.open(image_dir / im["file_name"]).convert("RGB") for im in chunk]
         sizes = [img.size for img in pil_images]  # (width, height)
+        check_image_frames(chunk, sizes, image_dir, annotation_file)
         batch = adapter.preprocess(pil_images)
         outputs = _as_numpy(predict_fn(batch))
         detections = adapter.postprocess(outputs, sizes)
@@ -273,7 +324,15 @@ def evaluate_dataset(
     elapsed = time.perf_counter() - started
     if dropped_no_object:
         print(f"[detr-trt] Dropped {dropped_no_object} no-object-class detections.")
-    stats = run_coco_eval(annotation_file, predictions, max_dets=topk)
+    # Hand the evaluator exactly the images that ran — including any that
+    # produced zero detections — so a max_images subset is scored on its own
+    # terms instead of against every image in the annotation file.
+    stats = run_coco_eval(
+        annotation_file,
+        predictions,
+        max_dets=topk,
+        img_ids=[int(im["id"]) for im in images],
+    )
     return CocoEvalResult(
         num_images=total,
         batch_size=batch_size,

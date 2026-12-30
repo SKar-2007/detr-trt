@@ -46,7 +46,11 @@ Changelog = "https://github.com/SKar-2007/detr-trt/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/SKar-2007/detr-trt#readme"
 
 [project.optional-dependencies]
-rfdetr = ["rfdetr[onnx]>=1.6"]
+# Tested range: 1.13.2 (uv.lock / local) through 1.14.3 (what an unpinned
+# pip resolves on a fresh machine). Bounded above so a future rfdetr release
+# cannot silently change preprocessing, export or label space underneath a
+# benchmark that claims to measure *this* stack.
+rfdetr = ["rfdetr[onnx]>=1.13,<1.15"]
 dfine = ["transformers>=4.51", "torch>=2.3", "onnx>=1.16"]
 onnx = ["onnxruntime>=1.19", "onnx>=1.16"]
 # TensorRT 11 supports only strongly-typed networks and removed the FP16 /

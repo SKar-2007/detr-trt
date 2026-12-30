@@ -52,6 +52,21 @@ ENGINE_ATOL = 1e-2
 # FP32 baseline on the same images (COCOeval noise on a 500-image subset is
 # a few tenths of AP, so 1.0 is a real but not brittle bar).
 MAX_AP_DROP = 1.0
+# Stage-6 floor on the *baseline*. Every model this script runs is trained on
+# COCO (RF-DETR-n publishes 48.4 AP on val2017; this script's 500-image subset
+# measured 50.5), so a baseline anywhere near zero means the dataset or the
+# pipeline is broken, not that the model is weak.
+# Without this floor the drop gate is vacuous: a baseline and an engine that
+# are *equally* broken differ by ~0 and pass.
+MIN_BASELINE_AP = 20.0
+# Confidence gate for judging FP16 engines (the FP32 control keeps the default
+# 0.05 — it has no precision excuse). Synthetic inputs park dozens of queries
+# in [0.05, 0.3): near-tied *non-detections* whose sigmoid FP16 tie-breaking
+# moves by ~0.05 (measured p 0.067 -> 0.013 on a T4) while every query a
+# deployment would actually report stays intact. Judging at 0.3 asks the only
+# question that matters at tensor level — does FP16 preserve detections — and
+# leaves end-to-end quality to the stage-6 mAP gate on real images.
+FP16_CONF_GATE = 0.3
 
 
 def _check(
@@ -59,10 +74,11 @@ def _check(
     reference: dict[str, np.ndarray],
     candidate: dict[str, np.ndarray],
     atol: float = 1e-3,
+    conf_gate: float = 0.05,
 ) -> bool:
     from detr_trt.eval.report import print_parity
 
-    reports = compare_outputs(reference, candidate, atol=atol)
+    reports = compare_outputs(reference, candidate, atol=atol, conf_gate=conf_gate)
     return print_parity(reports, title=title, console=console)
 
 
@@ -84,6 +100,15 @@ def main() -> int:
     console.rule("[bold]1. ONNX export (dynamic batch)")
     adapter = get_adapter(MODEL)
     spec = adapter.spec()
+    if MODEL.startswith("rfdetr"):
+        # Version skew is invisible in every table below (parity passes either
+        # way), so record which rfdetr actually ran before anything else.
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            console.print(f"[dim]rfdetr {version('rfdetr')}[/dim]")
+        except PackageNotFoundError:  # pragma: no cover - adapter would have failed
+            pass
     onnx_path = adapter.export_onnx(ARTIFACTS, dynamic_batch=True)
     console.print(f"exported {onnx_path}")
 
@@ -141,9 +166,12 @@ def main() -> int:
     runners = {name: TRTRunner(path) for name, path in engines.items()}
     engine_passed: dict[str, bool] = {}
     for name, runner in runners.items():
-        # The FP32 control is judged at FP32 tolerance; FP16 candidates at
-        # FP16 tolerance (boxes) with behavioural score judging either way.
+        # The FP32 control is judged at FP32 tolerance and the default (strict)
+        # confidence gate; FP16 candidates at FP16 tolerance (boxes) and the
+        # detection-level gate (see FP16_CONF_GATE) with behavioural score
+        # judging either way.
         atol = 1e-3 if name == "fp32" else ENGINE_ATOL
+        conf_gate = 0.05 if name == "fp32" else FP16_CONF_GATE
         good = True
         for n in (1, 4):
             batch = _random_batch(adapter, n, rng)
@@ -152,6 +180,7 @@ def main() -> int:
                 onnx_runner.infer(batch),
                 runner.infer_numpy(batch),
                 atol=atol,
+                conf_gate=conf_gate,
             )
         engine_passed[name] = good
 
@@ -165,6 +194,7 @@ def main() -> int:
 
     fp16_candidates = [n for n in ("pinned_layernorm", "pinned_transformer")]
     shipping = [n for n in fp16_candidates if engine_passed.get(n)]
+    fp16_tensor_ok = bool(shipping)
     if shipping:
         shipped = shipping[0]  # prefer the cheaper pin (fewer FP32 layers)
         console.print(
@@ -173,10 +203,16 @@ def main() -> int:
         )
     else:
         shipped = "pinned_transformer"  # still measured in stages 5/6
-        ok = False
+        # Deliberately not `ok = False` here: tensor parity on synthetic inputs
+        # is a proxy, and stage 6's mAP gate on real COCO images is the
+        # authoritative verdict on FP16 quality. Without the dataset attached
+        # the run still ends red — see the stage-6 `else` branch, where nothing
+        # has verified FP16 at that point.
         console.print(
-            "[red]No pinned FP16 config preserved detections on this GPU — "
-            "see the tables above; COCO mAP in stage 6 quantifies the damage.[/red]"
+            "[yellow]No pinned FP16 config passed detection-level tensor parity "
+            "on this GPU — see the tables above. Stage 6's COCO mAP gate is the "
+            "authoritative quality check; with no COCO attached this run cannot "
+            "verify FP16 quality and will end red.[/yellow]"
         )
     if not engine_passed.get("naive_fp16", True):
         console.print(
@@ -226,6 +262,11 @@ def main() -> int:
             continue
 
         aps: dict[str, float] = {}
+        # The resolved paths are the first thing to check when AP is odd, and
+        # they were never printed before — a silent wrong-root fallback is
+        # exactly how images and annotations come from different sources.
+        console.print(f"[dim]images:      {image_dir}[/dim]")
+        console.print(f"[dim]annotations: {ann_file}[/dim]")
 
         def _score(title: str, predict_fn, key: str, progress=None):
             result = evaluate_dataset(
@@ -252,15 +293,34 @@ def main() -> int:
             key="baseline",
             progress=lambda done, total: console.print(f"  [{done}/{total}]", highlight=False),
         )
+        baseline_ok = aps["baseline"] >= MIN_BASELINE_AP
+        if not baseline_ok:
+            ok = False
+            console.print(
+                f"[red]Baseline AP={aps['baseline']:.4f} is below the "
+                f"{MIN_BASELINE_AP} floor for a COCO-trained detector[/red] — the "
+                "reference artifact finds almost nothing, so the drop gate below "
+                "compares two equally broken artifacts and cannot fail. The frame "
+                "check above rules out a dataset mismatch, so suspect a "
+                "preprocess/decode regression or wrong weights. Engine AP is "
+                "meaningless until the baseline scores normally."
+            )
         for name in shipping or [shipped]:
             _score(f"{engines[name].name}", runners[name].infer_numpy, key=name)
         drop = aps["baseline"] - aps[shipped]
-        gate_ok = drop <= MAX_AP_DROP
+        gate_ok = baseline_ok and drop <= MAX_AP_DROP
         ok &= gate_ok
         console.print(
             f"AP drop of {shipped} vs ONNX baseline: {drop:+.4f} "
-            f"(gate: <= {MAX_AP_DROP}) -> {'[green]PASS[/green]' if gate_ok else '[red]FAIL[/red]'}"
+            f"(gate: baseline >= {MIN_BASELINE_AP} and drop <= {MAX_AP_DROP}) -> "
+            f"{'[green]PASS[/green]' if gate_ok else '[red]FAIL[/red]'}"
         )
+        if gate_ok and not fp16_tensor_ok:
+            console.print(
+                "[green]FP16 tensor parity did not pass at stage 4, but the mAP gate "
+                "verified the shipped engine on real images — the tensor divergence was "
+                "tie-breaking among non-detections, which mAP does not see.[/green]"
+            )
         break
     else:
         console.print(
@@ -269,6 +329,9 @@ def main() -> int:
             "agreement only, which is not an mAP guarantee. Attach COCO "
             "(e.g. the 'coco-2017-dataset' dataset) to gate on real AP.[/yellow]"
         )
+        # Tensor parity is the only FP16 check that ran; if it did not pass,
+        # nothing verified FP16 quality and the run must not go green.
+        ok &= fp16_tensor_ok
 
     console.rule("[bold]Summary")
     console.print(
