@@ -101,18 +101,51 @@ cross-check the Python timings.
 
 ## Benchmark table
 
-Fill this in from your own `kaggle_smoke.py` run (or `detr-trt bench` + `detr-trt map`).
-Numbers are intentionally not checked in — a benchmark you did not measure is a
-benchmark nobody should trust.
+Measured **2026-12-31** with `scripts/kaggle_smoke.py` (stage 5) on a Kaggle
+**NVIDIA Tesla T4**, RF-DETR-nano at 384×384: one ONNX export compiled into four
+TensorRT 10.x engines (dynamic batch profile min/opt/max = 1/4/8), CUDA-event
+timing, warmup 30 / 100 timed runs per cell. `FPS` is per-image throughput at
+median latency. Driver/CUDA versions were not captured in that log; every filled
+cell is a direct measurement, and each row states the precision mode that
+produced it.
+
+`COCO AP` / `AP50` are still `—`: that run had no COCO dataset attached, so
+stage 6 was skipped. mAP must come from the *same* `.engine` file as the
+latency (see CONTRIBUTING), so those cells fill in from a COCO-attached run —
+never borrowed from a different artifact.
 
 | model | backend | batch | p50 ms | p95 ms | p99 ms | FPS | COCO AP | AP50 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | rfdetr-n | PyTorch FP32 | 1 | — | — | — | — | — | — |
 | rfdetr-n | ONNX Runtime CUDA | 1 | — | — | — | — | — | — |
-| rfdetr-n | TensorRT FP16 (naive) | 1 | — | — | — | — | — | — |
-| rfdetr-n | TensorRT FP16 (pinned) | 1 | — | — | — | — | — | — |
-| rfdetr-n | TensorRT FP16 (pinned) | 4 | — | — | — | — | — | — |
-| rfdetr-n | TensorRT FP16 (pinned) | 8 | — | — | — | — | — | — |
+| rfdetr-n | TensorRT FP32 (control) | 1 | 12.442 | 12.538 | 12.564 | 80.4 | — | — |
+| rfdetr-n | TensorRT FP32 (control) | 4 | 41.588 | 42.464 | 42.517 | 96.2 | — | — |
+| rfdetr-n | TensorRT FP32 (control) | 8 | 85.262 | 86.056 | 86.143 | 93.8 | — | — |
+| rfdetr-n | TensorRT FP16 (naive, no pinning) | 1 | 3.685 | 3.738 | 3.764 | 271.4 | — | — |
+| rfdetr-n | TensorRT FP16 (naive, no pinning) | 4 | 9.762 | 9.892 | 9.998 | 409.8 | — | — |
+| rfdetr-n | TensorRT FP16 (naive, no pinning) | 8 | 19.886 | 20.058 | 20.224 | 402.3 | — | — |
+| rfdetr-n | TensorRT FP16 (LayerNorm pinned) | 1 | 3.342 | 3.434 | 3.445 | 299.2 | — | — |
+| rfdetr-n | TensorRT FP16 (LayerNorm pinned) | 4 | 9.805 | 10.008 | 10.031 | 408.0 | — | — |
+| rfdetr-n | TensorRT FP16 (LayerNorm pinned) | 8 | 19.609 | 19.862 | 19.871 | 408.0 | — | — |
+| rfdetr-n | TensorRT FP16 (transformer+heads pinned) | 1 | 4.245 | 4.401 | 4.419 | 235.6 | — | — |
+| rfdetr-n | TensorRT FP16 (transformer+heads pinned) | 4 | 12.432 | 12.685 | 12.716 | 321.8 | — | — |
+| rfdetr-n | TensorRT FP16 (transformer+heads pinned) | 8 | 25.220 | 25.619 | 25.677 | 317.2 | — | — |
+
+What the measured rows show:
+
+* **FP16 is 3.4–4.3× faster than the FP32 control** (batch 1: 12.44 → 3.69 ms;
+  batch 8: 85.26 → 19.89 ms). Nearly all of that speedup is already present in
+  the naive, unpinned FP16 build — see the next two rows for what pinning costs.
+* **LayerNorm pinning costs nothing measurable**: `pinned_layernorm` vs naive
+  FP16 is −9.3% / +0.4% / −1.4% at batch 1/4/8 — i.e. equal or faster within
+  run-to-run noise at every batch. The accuracy fix is free on this GPU.
+* **Pinning transformer + heads in FP32 costs 15–27%** vs naive FP16
+  (batch 1: 4.25 vs 3.69 ms) but still runs ~3× faster than FP32 — the price
+  of the stricter parity configuration.
+
+PyTorch and ONNX Runtime GPU latency are not measured yet (stage 2 runs both on
+CPU, on purpose, for parity only). PyTorch FP32 and ONNX Runtime CUDA rows stay
+`—` until someone benchmarks them.
 
 Reproduce with:
 
