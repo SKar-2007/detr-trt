@@ -190,11 +190,18 @@ def run_coco_eval(
 
     # pycocotools computes the headline AP with a hardcoded maxDets=100 lookup;
     # when params.maxDets has no 100 entry (DETR convention is 300) that stat
-    # comes back as -1. Recompute it against maxDets[2] so the number is real.
+    # comes back as -1 — which is why the raw table printed above shows
+    # "maxDets=100 = -1.000". Recompute it against maxDets[2] so the number
+    # is real, and say so, because the printed line is otherwise convincing.
     if stats[0] < 0 and int(max_dets) != 100:
         precision = ev.eval["precision"][:, :, :, 0, 2]  # IoU x R x class, area=all, maxDets[2]
         valid = precision[precision > -1]
         stats[0] = float(valid.mean()) if valid.size else -1.0
+        print(
+            f"[detr-trt] The raw 'maxDets=100 = -1.000' line above is a pycocotools "
+            f"lookup quirk (params.maxDets=[1, 10, {max_dets}] has no 100 entry); "
+            f"headline AP is recomputed at maxDets={max_dets} = {stats[0]:.4f}."
+        )
     return dict(zip(keys, stats, strict=True))
 
 
