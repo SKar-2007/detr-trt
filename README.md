@@ -22,6 +22,16 @@ Deploying a transformer detector to TensorRT usually fails in exactly three ways
 
 ---
 
+![One-to-many vs one-to-one assignment](assets/paradigm_comparison.svg)
+
+RF-DETR and D-FINE decode a **fixed set of queries** instead of a dense
+proposal list: training matches each ground-truth object to exactly one
+query, so inference emits one box per object and needs no NMS step. That is
+why `postprocess()` hands back raw query outputs and `detr-trt verify`
+compares them query-by-query rather than post-dedup detections.
+
+---
+
 ## Install
 
 ```bash
